@@ -10,7 +10,14 @@ final class GenreRouter: ObservableObject {
         didSet {
             defaults.set(enabled, forKey: Keys.enabled)
             eqModel.pauseSaving = enabled
-            if !enabled { finishMeasuring() }
+            if !enabled {
+                finishMeasuring()
+                track = nil
+                matchSource = nil
+                activity = .none
+                temporarilyAdjusted = false
+                adjustmentCleared = false
+            }
             updateAnalyzerActive()
             if enabled { refreshNow() } else { returnToDefault(reason: "Auto EQ off") }
         }
@@ -46,7 +53,7 @@ final class GenreRouter: ObservableObject {
             if adaptiveEnabled {
                 restartAdaptiveForCurrentTrack()
             } else if let base = baseGains {
-                applyCorrection(AdaptiveReferences.zeros, base: base, note: "", duration: 1.2)
+                applyCorrection(AdaptiveReferences.zeros, base: base, note: "", duration: 1.2, then: .curveApplied)
             }
         }
     }
@@ -59,6 +66,27 @@ final class GenreRouter: ObservableObject {
     @Published var status = "Off"
     @Published var lastError: String?
     @Published var activeCurve: EQCurve?
+
+    // Read-only values for the main panel. Set on the main thread only; no effect on the sound.
+    struct TrackDisplay: Equatable {
+        var id: String
+        var title: String
+        var artist: String
+        var artworkURL: URL?
+    }
+    enum Activity {
+        case none, identifying, matching, curveApplied, learning, fineTuning, remembered, systemAudio
+    }
+    @Published private(set) var track: TrackDisplay?
+    @Published private(set) var activity: Activity = .none
+    @Published private(set) var matchSource: String?
+    /// The user changed the EQ while Auto EQ is on, and it is still in place.
+    @Published private(set) var temporarilyAdjusted = false
+    /// True for a few seconds after an automatic change has replaced that adjustment.
+    @Published private(set) var adjustmentCleared = false
+    private var clearedGeneration = 0
+    /// The curve chosen for this track, before the per-track correction.
+    @Published private(set) var baseGains: [Float]?
     @Published var playlistNames: [String] = []
     @Published var showingSettings = false
     @Published var editingCurve: EQCurve = .house
@@ -69,7 +97,6 @@ final class GenreRouter: ObservableObject {
     private let eqModel: EQModel
     private let analyzer: SpectrumAnalyzer
     private var references = AdaptiveReferences.load()
-    private var baseGains: [Float]?                // curve before the per-track correction
     private var correction = AdaptiveReferences.zeros
     private var adaptiveKey = "default"
     private var adaptiveGeneration = 0
@@ -239,6 +266,7 @@ final class GenreRouter: ObservableObject {
                 self.spotifyPlaying = true
                 self.lastSpotifyActivity = Date()
                 self.updateAnalyzerActive()
+                self.setArtwork(now.artworkURL, trackID: now.trackID)
                 guard uri != self.lastTrackURI else { return }
                 self.lastTrackURI = uri
                 self.evaluate(trackID: now.trackID, artist: now.artistName, title: now.trackName)
@@ -280,6 +308,11 @@ final class GenreRouter: ObservableObject {
             measuringID = trackID
         }
         currentTrackID = trackID
+        if track?.id != trackID {
+            track = TrackDisplay(id: trackID, title: title, artist: artist, artworkURL: nil)
+        }
+        matchSource = nil
+        activity = .identifying
         let connected = isConnected
         let mappingSnapshot = mapping
         let fallbackSnapshot = fallbacks
@@ -295,6 +328,7 @@ final class GenreRouter: ObservableObject {
                 for _ in 0..<3 {
                     if let now = try? await self.spotify.currentlyPlaying(), now.trackID == trackID {
                         playlistID = now.playlistID
+                        await MainActor.run { self.setArtwork(now.artworkURL, trackID: trackID) }
                         break
                     }
                     try? await Task.sleep(nanoseconds: 800_000_000)
@@ -309,11 +343,11 @@ final class GenreRouter: ObservableObject {
             if let name = playlistName {
                 let rule = mappingSnapshot[name.lowercased()] ?? PlaylistRule.byGenre
                 if rule == PlaylistRule.ignore {
-                    await self.finish(generation: generation, curve: nil, reason: name)
+                    await self.finish(generation: generation, curve: nil, reason: name, source: "Playlist")
                     return
                 }
                 if let curve = EQCurve(rawValue: rule) {
-                    await self.finish(generation: generation, curve: curve, reason: name)
+                    await self.finish(generation: generation, curve: curve, reason: name, source: "Playlist")
                     return
                 }
             }
@@ -321,6 +355,9 @@ final class GenreRouter: ObservableObject {
             // 2. Per-track genre tags: ListenBrainz (track + album + artist), Discogs (release styles),
             //    then MusicBrainz (artist).
             var seenTags: [String] = []
+            await MainActor.run {
+                if generation == self.requestGeneration, self.enabled { self.activity = .matching }
+            }
             if !artist.isEmpty {
                 if !lbToken.isEmpty {
                     var tags = self.memory.tags(trackID: trackID, source: "lb") ?? []
@@ -330,7 +367,7 @@ final class GenreRouter: ObservableObject {
                     }
                     seenTags = tags
                     if let match = GenreRules.curve(forTags: tags) {
-                        await self.finish(generation: generation, curve: match.curve, reason: "\(artist) · \(match.tag)")
+                        await self.finish(generation: generation, curve: match.curve, reason: "\(artist) · \(match.tag)", source: "Genre")
                         return
                     }
                 }
@@ -343,7 +380,7 @@ final class GenreRouter: ObservableObject {
                     if seenTags.isEmpty { seenTags = styles }
                     if let match = GenreRules.curve(forTags: styles) {
                         await self.finish(generation: generation, curve: match.curve,
-                                          reason: "\(artist) · \(match.tag) (Discogs)")
+                                          reason: "\(artist) · \(match.tag) (Discogs)", source: "Genre")
                         return
                     }
                 }
@@ -354,7 +391,7 @@ final class GenreRouter: ObservableObject {
                 }
                 if seenTags.isEmpty { seenTags = artistTags }
                 if let match = GenreRules.curve(forTags: artistTags) {
-                    await self.finish(generation: generation, curve: match.curve, reason: "\(artist) · \(match.tag)")
+                    await self.finish(generation: generation, curve: match.curve, reason: "\(artist) · \(match.tag)", source: "Genre")
                     return
                 }
             }
@@ -365,7 +402,7 @@ final class GenreRouter: ObservableObject {
                let raw = fallbackSnapshot[name.lowercased()],
                let curve = EQCurve(rawValue: raw) {
                 let why = shown.isEmpty ? "no tags for \(artist)" : "no match (\(shown))"
-                await self.finish(generation: generation, curve: curve, reason: "\(name) fallback · \(why)")
+                await self.finish(generation: generation, curve: curve, reason: "\(name) fallback · \(why)", source: "Playlist fallback")
                 return
             }
             await self.finish(generation: generation, curve: nil,
@@ -384,9 +421,10 @@ final class GenreRouter: ObservableObject {
         return nil
     }
 
-    private func finish(generation: Int, curve: EQCurve?, reason: String) async {
+    private func finish(generation: Int, curve: EQCurve?, reason: String, source: String? = nil) async {
         await MainActor.run {
             guard generation == self.requestGeneration, self.enabled else { return }
+            self.matchSource = source
             if let curve {
                 self.activeCurve = curve
                 self.status = "\(curve.title) — \(reason)"
@@ -419,7 +457,11 @@ final class GenreRouter: ObservableObject {
         adaptiveKey = key
         correction = AdaptiveReferences.zeros
         adaptiveGeneration += 1
-        fade(to: gains)
+        activity = enabled ? .matching : .none
+        fade(to: gains) { [weak self] in
+            guard let self, self.activity == .matching else { return }
+            self.activity = .curveApplied
+        }
         guard perTrack, enabled, adaptiveEnabled else {
             if !adaptiveEnabled { adaptiveNote = "" }
             return
@@ -436,13 +478,13 @@ final class GenreRouter: ObservableObject {
            references.hasReference(for: key) {
             let result = references.correction(for: stored.levels, key: key, learn: false)
             let note = result.note.replacingOccurrences(of: "Adaptive:", with: "Adaptive (from past plays):")
-            applyCorrection(result.correction, base: gains, note: note, duration: 2.0)
+            applyCorrection(result.correction, base: gains, note: note, duration: 2.0, then: .remembered)
             return
         }
         // Saved by v10, no full fingerprint yet: use its saved EQ and measure quietly.
         if let id, let saved = memory.correction(trackID: id, key: key) {
             let note = AdaptiveReferences.describe(saved).replacingOccurrences(of: "Adaptive:", with: "Adaptive (remembered):")
-            applyCorrection(saved, base: gains, note: note, duration: 2.0)
+            applyCorrection(saved, base: gains, note: note, duration: 2.0, then: .remembered)
             return
         }
         adaptiveNote = "Adaptive: listening…"
@@ -500,6 +542,8 @@ final class GenreRouter: ObservableObject {
             let snapshot = self.analyzer.snapshot()
             guard snapshot.frames >= 40 else { return }
 
+            // "Learning" is only claimed once real (non-silent) audio has been measured.
+            if self.activity == .curveApplied { self.activity = .learning }
             let result = self.references.correction(for: snapshot.levels, key: key, learn: false)
             var target = result.correction
             var note = result.note
@@ -513,18 +557,20 @@ final class GenreRouter: ObservableObject {
             let biggestChange = zip(target, self.correction).map { abs($0 - $1) }.max() ?? 0
             let firstMove = self.correction == AdaptiveReferences.zeros
             if biggestChange >= 0.5 {
-                self.applyCorrection(target, base: base, note: note, duration: firstMove ? 2.0 : 5.0)
+                self.applyCorrection(target, base: base, note: note, duration: firstMove ? 2.0 : 5.0, then: .learning)
             } else {
                 self.adaptiveNote = note
             }
         }
     }
 
-    private func applyCorrection(_ newCorrection: [Float], base: [Float], note: String, duration: Double) {
+    private func applyCorrection(_ newCorrection: [Float], base: [Float], note: String, duration: Double,
+                                 then finished: Activity) {
         correction = newCorrection
         adaptiveNote = note
         let target = zip(base, newCorrection).map { max(-12, min(12, $0 + $1)) }
-        fade(to: target, duration: duration)
+        activity = finished == .remembered ? .matching : .fineTuning
+        fade(to: target, duration: duration) { [weak self] in self?.activity = finished }
     }
 
     /// Non-Spotify audio has no track changes to hook into, so re-measure every 20 s
@@ -538,6 +584,8 @@ final class GenreRouter: ObservableObject {
             updateAnalyzerActive()
             activeCurve = nil
             currentTrackID = nil
+            track = nil
+            matchSource = nil
             status = "Normal curve — not playing from Spotify"
             lastTrackURI = ""      // so resuming Spotify re-applies the right curve
             setBase(deviceDefaultGains() ?? eqModel.bands, key: "browser", perTrack: false)
@@ -552,8 +600,9 @@ final class GenreRouter: ObservableObject {
         // Compare against your overall library; don't learn from browser audio (could be speech).
         let result = references.correction(for: snapshot.levels, key: AdaptiveReferences.globalKey, learn: false)
         let change = zip(result.correction, correction).map { abs($0 - $1) }.max() ?? 0
+        if change < 1.0 { activity = .systemAudio }
         if change >= 1.0 {
-            applyCorrection(result.correction, base: base, note: result.note, duration: 3.0)
+            applyCorrection(result.correction, base: base, note: result.note, duration: 3.0, then: .systemAudio)
         } else if adaptiveNote == "Adaptive: listening…" {
             adaptiveNote = result.note
         }
@@ -594,14 +643,23 @@ final class GenreRouter: ObservableObject {
     }
 
     /// Glides the sliders to the new curve over ~1.2s so there's no click or jump.
-    private func fade(to target: [Float], duration: Double = 1.2) {
+    private func fade(to target: [Float], duration: Double = 1.2, completion: (() -> Void)? = nil) {
         fadeTimer?.invalidate()
         let start = eqModel.bands
+        if temporarilyAdjusted {
+            temporarilyAdjusted = false
+            let moves = zip(start, target).contains { abs($0 - $1) >= 0.05 }
+            if enabled, moves { showAdjustmentCleared() }
+        }
         guard start.count == target.count else {
             eqModel.applyAutomatic(target)
+            completion?()
             return
         }
-        if zip(start, target).allSatisfy({ abs($0 - $1) < 0.01 }) { return }
+        if zip(start, target).allSatisfy({ abs($0 - $1) < 0.01 }) {
+            completion?()
+            return
+        }
 
         let steps = 24
         var step = 0
@@ -610,13 +668,40 @@ final class GenreRouter: ObservableObject {
             let fraction = Float(step) / Float(steps)
             let bands = zip(start, target).map { $0 + ($1 - $0) * fraction }
             self?.eqModel.applyAutomatic(bands)
-            if step >= steps { timer.invalidate() }
+            if step >= steps {
+                timer.invalidate()
+                completion?()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         fadeTimer = timer
     }
 
     // MARK: - Editing
+
+    /// The user moved a band, or picked a preset: stop any glide so it doesn't pull against them.
+    /// As before, the next track (or a later adaptive change) takes over again.
+    func userDidAdjust() {
+        fadeTimer?.invalidate()
+        guard enabled else { return }
+        temporarilyAdjusted = true
+        adjustmentCleared = false
+    }
+
+    private func showAdjustmentCleared() {
+        adjustmentCleared = true
+        clearedGeneration += 1
+        let generation = clearedGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, generation == self.clearedGeneration else { return }
+            self.adjustmentCleared = false
+        }
+    }
+
+    private func setArtwork(_ url: URL?, trackID: String) {
+        guard let url, track?.id == trackID, track?.artworkURL != url else { return }
+        track?.artworkURL = url
+    }
 
     func rule(forPlaylist name: String) -> String {
         mapping[name.lowercased()] ?? PlaylistRule.byGenre
@@ -656,6 +741,7 @@ final class GenreRouter: ObservableObject {
         adaptiveGeneration += 1
         correction = AdaptiveReferences.zeros
         adaptiveNote = "Editing \(editingCurve.title)"
+        userDidAdjust()
         eqModel.applyAutomatic(gains(for: editingCurve))
     }
 

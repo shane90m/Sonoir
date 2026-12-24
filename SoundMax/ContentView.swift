@@ -21,35 +21,39 @@ struct ContentView: View {
 
     @StateObject private var launchAtLogin = LaunchAtLogin()
 
+    @EnvironmentObject var router: GenreRouter
+    @Environment(\.colorScheme) private var scheme
+
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 0) {
             header
-
-            Divider()
-
-            eqSliders
-
-            // Volume slider for HDMI/devices without hardware volume
-            if audioEngine.outputDeviceNeedsVolumeControl {
-                volumeControl
+            NowPlayingView()
+                .padding(.top, 23)
+            curveControls
+                .padding(.top, 20)
+            EQPlotView(gains: eqModel.bands,
+                       assigned: router.enabled ? router.baseGains : nil,
+                       curveName: curveName,
+                       enabled: eqModel.isEnabled) { band, gain in
+                router.userDidAdjust()
+                eqModel.bands[band] = gain
             }
-
-            Divider()
-
-            presetControls
-
-            GenreAutoSection()
-
-            Divider()
-
+            .padding(.top, 17)
+            volumeControl
+                .padding(.top, 20)
+            Rectangle()
+                .fill(FlowPalette(scheme).divider)
+                .frame(height: 1)
+                .padding(.top, 17)
+            autoRow
+                .padding(.top, 14)
             deviceControls
-
-            Divider()
-
-            footer
+                .padding(.top, 14)
         }
-        .padding()
-        .frame(width: 440)
+        .padding(.horizontal, 22)
+        .padding(.top, 21)
+        .padding(.bottom, 18)
+        .frame(width: 434)
         .onAppear {
             deviceManager.refreshDevices()
             setupDeviceChangeCallback()
@@ -57,7 +61,7 @@ struct ContentView: View {
             autoSelectDevices()
             ui.selectedOutputID = audioEngine.selectedOutputDeviceID
         }
-        // Keep the pickers in step when the engine reconnects devices by itself.
+        // Keep the menus in step when the engine reconnects devices by itself.
         .onReceive(audioEngine.$selectedOutputDeviceID) { id in
             deviceManager.refreshDevices()
             if ui.selectedOutputID != id { ui.selectedOutputID = id }
@@ -67,7 +71,6 @@ struct ContentView: View {
         }
         .onChange(of: eqModel.bands) { newValue in
             audioEngine.setAllGains(newValue)
-            eqModel.clearPresetSelection()
         }
         .onChange(of: eqModel.isEnabled) { newValue in
             audioEngine.setBypass(!newValue)
@@ -91,30 +94,71 @@ struct ContentView: View {
     }
 
     private var header: some View {
-        HStack {
+        HStack(spacing: 10) {
             Image(systemName: "slider.horizontal.3")
-                .font(.title2)
+                .font(.system(size: 17))
+                .accessibilityHidden(true)
 
-            Text("SoundMax EQ")
-                .font(.headline)
+            Text("SoundMax")
+                .font(.system(size: 15, weight: .semibold))
+                .popover(isPresented: $ui.showingHelp) {
+                    helpView
+                }
 
             Spacer()
 
-            Button {
-                ui.showingHelp.toggle()
-            } label: {
-                Image(systemName: "questionmark.circle")
-                    .foregroundColor(.secondary)
-            }
-            .buttonStyle(.plain)
-            .popover(isPresented: $ui.showingHelp) {
-                helpView
-            }
+            Image(systemName: "gearshape")
+                .font(.system(size: 15))
+                .foregroundColor(.secondary)
+                .frame(width: 26, height: 26)
+                .overlay(PopupOverlay(accessibilityName: "Settings", help: "Settings", items: gearItems))
+                .popover(isPresented: $router.showingSettings) {
+                    GenreSettingsView()
+                        .environmentObject(router)
+                        .environmentObject(eqModel)
+                }
 
-            Toggle("", isOn: $eqModel.isEnabled)
+            Toggle("Enable EQ", isOn: $eqModel.isEnabled)
                 .toggleStyle(.switch)
+                .controlSize(.small)
                 .labelsHidden()
+                .help("EQ on or off")
         }
+        .frame(height: 26)
+    }
+
+    private func gearItems() -> [PopupItem] {
+        var items: [PopupItem] = [
+            PopupItem(title: "Accounts, curves and learning…") { router.showingSettings = true },
+            .separator
+        ]
+        if let device = eqModel.currentDeviceName {
+            if eqModel.hasDeviceProfile {
+                items.append(PopupItem(title: "Profile saved for \(device)"))
+                items.append(PopupItem(title: "Delete output profile") { eqModel.deleteCurrentDeviceProfile() })
+            } else {
+                items.append(PopupItem(title: "Save output profile for \(device)") { eqModel.saveCurrentAsDeviceProfile() })
+            }
+            items.append(.separator)
+        }
+        items.append(PopupItem(title: "Launch at login", checked: launchAtLogin.isEnabled) {
+            launchAtLogin.isEnabled.toggle()
+        })
+        items.append(PopupItem(title: audioEngine.isRunning ? "Stop processing" : "Start processing") {
+            if audioEngine.isRunning { audioEngine.stop() } else { audioEngine.start() }
+        })
+        // What the app is doing, in its own words.
+        let diagnostics = [router.enabled ? router.status : "",
+                           router.enabled ? router.adaptiveNote : "",
+                           audioEngine.errorMessage ?? ""].filter { !$0.isEmpty }
+        if !diagnostics.isEmpty {
+            items.append(.separator)
+            items += diagnostics.map { PopupItem(title: String($0.prefix(90))) }
+        }
+        items.append(.separator)
+        items.append(PopupItem(title: "Help") { ui.showingHelp = true })
+        items.append(PopupItem(title: "Quit SoundMax") { NSApplication.shared.terminate(nil) })
+        return items
     }
 
     private var helpView: some View {
@@ -125,12 +169,12 @@ struct ContentView: View {
             Divider()
 
             Group {
-                helpRow(icon: "slider.vertical.3", title: "EQ Sliders", desc: "Drag up to boost, down to cut (±12dB)")
+                helpRow(icon: "slider.vertical.3", title: "EQ curve", desc: "Drag a point, or use the arrow keys. Double-click to centre it")
                 helpRow(icon: "speaker.wave.2", title: "Volume", desc: "Software volume for HDMI outputs")
                 helpRow(icon: "square.and.arrow.down", title: "Presets", desc: "Select or save EQ configurations")
                 helpRow(icon: "headphones", title: "AutoEQ", desc: "Apply headphone correction curves")
                 helpRow(icon: "hifispeaker", title: "Device Profiles", desc: "EQ settings saved per output device")
-                helpRow(icon: "power", title: "Start/Stop", desc: "Toggle audio processing")
+                helpRow(icon: "power", title: "Start/Stop", desc: "In the gear menu")
             }
 
             Divider()
@@ -161,297 +205,234 @@ struct ContentView: View {
         }
     }
 
-    private static let frequencyTooltips = [
-        "Sub-bass: Rumble, sub-woofer content",
-        "Bass: Kick drums, bass guitar fundamentals",
-        "Low-mid: Bass warmth, body of sound",
-        "Mid-bass: Reduce for less muddiness",
-        "Midrange: Vocal body, snare drum",
-        "Upper-mid: Vocal presence, clarity",
-        "Presence: Detail, intelligibility",
-        "Brilliance: Attack, consonants, hi-hat",
-        "Treble: Airiness, cymbal shimmer",
-        "Air: Sparkle, highest harmonics"
-    ]
+    // MARK: - Curve name, presets, headphones, reset
 
-    private var eqSliders: some View {
-        HStack(spacing: 6) {
-            ForEach(0..<10, id: \.self) { index in
-                EQSliderView(
-                    value: $eqModel.bands[index],
-                    label: EQModel.frequencyLabels[index],
-                    tooltip: Self.frequencyTooltips[index]
-                )
+    private var presetName: String {
+        if let preset = eqModel.selectedBuiltInPreset, preset.values == eqModel.bands { return preset.rawValue }
+        if let preset = eqModel.selectedCustomPreset, preset.values == eqModel.bands { return preset.name }
+        return "Custom"
+    }
+
+    /// With Auto EQ on, the curve chosen for this track; once you change it, what you chose.
+    private var curveName: String {
+        guard router.enabled else { return presetName }
+        // A preset picked for now shows its name; a dragged band keeps the assigned name.
+        if router.temporarilyAdjusted && presetName != "Custom" { return presetName }
+        return router.activeCurve?.title ?? "Normal"
+    }
+
+    private var curveControls: some View {
+        HStack(spacing: 5) {
+            HStack(spacing: 8) {
+                Text(curveName)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 7).fill(FlowPalette(scheme).field))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(FlowPalette(scheme).divider))
+            .overlay(PopupOverlay(accessibilityName: "Curve: \(curveName)", help: curveName, items: presetItems))
+            .frame(maxWidth: 210, alignment: .leading)
+
+            FlowIconButton(symbol: "plus", name: "Save preset") {
+                ui.newPresetName = ""
+                ui.showingSavePreset = true
+            }
+
+            FlowIconButton(symbol: "headphones", name: "Headphone correction") {
+                ui.showingAutoEQ = true
+            }
+            .popover(isPresented: $ui.showingAutoEQ) {
+                AutoEQView()
+                    .environmentObject(eqModel)
+                    .environmentObject(router)
+            }
+
+            Spacer()
+
+            Button {
+                router.userDidAdjust()
+                eqModel.reset()
+            } label: {
+                Label("Reset", systemImage: "arrow.counterclockwise")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Reset all bands to 0 dB")
+        }
+    }
+
+    private func presetItems() -> [PopupItem] {
+        var items: [PopupItem] = BuiltInPreset.allCases.map { preset in
+            PopupItem(title: preset.rawValue, checked: presetName == preset.rawValue) {
+                router.userDidAdjust()
+                eqModel.applyBuiltInPreset(preset)
             }
         }
-        .opacity(eqModel.isEnabled ? 1.0 : 0.5)
-        .disabled(!eqModel.isEnabled)
+        if !presetManager.customPresets.isEmpty {
+            items.append(.separator)
+            items += presetManager.customPresets.map { preset in
+                PopupItem(title: preset.name, checked: presetName == preset.name) {
+                    router.userDidAdjust()
+                    eqModel.applyCustomPreset(preset)
+                }
+            }
+        }
+        if let custom = eqModel.selectedCustomPreset, custom.values == eqModel.bands {
+            items.append(.separator)
+            items.append(PopupItem(title: "Delete “\(custom.name)”") {
+                presetManager.deletePreset(custom)
+                router.userDidAdjust()
+                eqModel.applyBuiltInPreset(.flat)
+            })
+        }
+        return items
     }
+
+    // MARK: - Volume
 
     private var volumeControl: some View {
-        VStack(spacing: 4) {
-            HStack {
-                Image(systemName: "speaker.fill")
-                    .foregroundColor(.secondary)
-                    .font(.caption)
+        let available = audioEngine.outputDeviceNeedsVolumeControl
+        return VStack(spacing: 3) {
+            HStack(spacing: 12) {
+                Button(action: toggleMute) {
+                    Image(systemName: available && eqModel.volume == 0 ? "speaker.slash.fill" : "speaker.fill")
+                        .foregroundColor(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!available)
+                .help(eqModel.volume == 0 ? "Unmute" : "Mute")
+                .accessibilityLabel(eqModel.volume == 0 ? "Unmute" : "Mute")
 
                 Slider(value: $eqModel.volume, in: 0...1)
-                    .help("Software volume control - macOS disables hardware volume for HDMI outputs")
+                    .controlSize(.small)
+                    .disabled(!available)
+                    .help(available ? "Software volume" : "This output has its own volume control")
+                    .accessibilityLabel("Volume")
 
-                Image(systemName: "speaker.wave.3.fill")
+                Image(systemName: "speaker.wave.2.fill")
                     .foregroundColor(.secondary)
-                    .font(.caption)
+                    .accessibilityHidden(true)
 
-                Text("\(Int(eqModel.volume * 100))%")
-                    .font(.caption)
+                Text(available ? "\(Int(eqModel.volume * 100))%" : "—")
+                    .font(.system(size: 11.5).monospacedDigit())
                     .foregroundColor(.secondary)
-                    .frame(width: 35, alignment: .trailing)
+                    .frame(width: 34, alignment: .trailing)
             }
-
-            Text("HDMI Volume (no hardware control)")
-                .font(.caption2)
-                .foregroundColor(.secondary)
-        }
-    }
-
-    private var presetControls: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Text("Preset")
+            if !available {
+                Text("Use this output’s own volume control")
+                    .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
-
-                Spacer()
-
-                Menu {
-                    // Built-in presets
-                    Section("Built-in") {
-                        ForEach(BuiltInPreset.allCases) { preset in
-                            Button(preset.rawValue) {
-                                eqModel.applyBuiltInPreset(preset)
-                            }
-                        }
-                    }
-
-                    // Custom presets
-                    if !presetManager.customPresets.isEmpty {
-                        Section("Custom") {
-                            ForEach(presetManager.customPresets) { preset in
-                                Button(preset.name) {
-                                    eqModel.applyCustomPreset(preset)
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack {
-                        Text(currentPresetName)
-                            .frame(width: 120, alignment: .leading)
-                        Image(systemName: "chevron.down")
-                            .font(.caption)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.gray.opacity(0.2))
-                    .cornerRadius(6)
-                }
-                .help("Select a preset EQ curve")
-
-                Button {
-                    ui.newPresetName = ""
-                    ui.showingSavePreset = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.borderless)
-                .help("Save current EQ as a custom preset")
-
-                Button {
-                    ui.showingAutoEQ = true
-                } label: {
-                    Image(systemName: "headphones")
-                }
-                .buttonStyle(.borderless)
-                .help("Apply AutoEQ headphone correction")
-                .popover(isPresented: $ui.showingAutoEQ) {
-                    AutoEQView()
-                        .environmentObject(eqModel)
-                }
-
-                if let customPreset = eqModel.selectedCustomPreset {
-                    Button {
-                        presetManager.deletePreset(customPreset)
-                        eqModel.applyBuiltInPreset(.flat)
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundColor(.red)
-                    .help("Delete this preset")
-                }
             }
         }
     }
 
-    private var currentPresetName: String {
-        if let preset = eqModel.selectedBuiltInPreset {
-            return preset.rawValue
-        } else if let preset = eqModel.selectedCustomPreset {
-            return preset.name
+    /// Mute is software volume at zero. The level to return to is remembered per output,
+    /// so it survives closing the app while muted.
+    private func toggleMute() {
+        let key = "mute_previous_volume_" + (audioEngine.outputDeviceUID ?? "default")
+        if eqModel.volume > 0 {
+            UserDefaults.standard.set(eqModel.volume, forKey: key)
+            eqModel.volume = 0
         } else {
-            return "Custom"
+            let previous = UserDefaults.standard.float(forKey: key)
+            eqModel.volume = previous > 0 ? previous : 0.25     // nothing remembered: come back quietly
         }
     }
+
+    // MARK: - Auto EQ
+
+    private var sourceText: String {
+        guard router.enabled else { return "Manual" }
+        if let source = router.matchSource, let curve = router.activeCurve {
+            return "\(source) · \(curve.title)"
+        }
+        return "Playlist & genre"
+    }
+
+    private var autoRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "sparkles")
+                .foregroundColor(FlowPalette(scheme).accent)
+                .accessibilityHidden(true)
+            Text("Auto EQ")
+                .font(.system(size: 12.5, weight: .medium))
+            Text(sourceText)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(router.status)
+            Toggle("Auto EQ", isOn: $router.enabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+        }
+    }
+
+    // MARK: - Routing
 
     private var deviceControls: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Text("Input")
-                    .foregroundColor(.secondary)
-                    .frame(width: 50, alignment: .leading)
-
-                Picker("", selection: $ui.selectedInputID) {
-                    Text("Select...").tag(nil as AudioDeviceID?)
-                    ForEach(deviceManager.inputDevices) { device in
-                        Text(device.name).tag(device.id as AudioDeviceID?)
-                    }
-                }
-                .labelsHidden()
-                .help("Select BlackHole 2ch to capture system audio")
-                .onChange(of: ui.selectedInputID) { newDevice in
-                    if let deviceID = newDevice {
-                        audioEngine.setInputDevice(deviceID)
-                    }
-                }
-            }
-
-            HStack {
-                Text("Output")
-                    .foregroundColor(.secondary)
-                    .frame(width: 50, alignment: .leading)
-
-                Picker("", selection: $ui.selectedOutputID) {
-                    Text("Select...").tag(nil as AudioDeviceID?)
-                    ForEach(deviceManager.outputDevices) { device in
-                        Text(device.name).tag(device.id as AudioDeviceID?)
-                    }
-                }
-                .labelsHidden()
-                .help("Select your speakers or headphones")
-                .onChange(of: ui.selectedOutputID) { newDevice in
-                    if let deviceID = newDevice {
-                        audioEngine.setOutputDevice(deviceID)
-                    }
-                }
-            }
-
-            // Device profile controls
-            if eqModel.currentDeviceName != nil {
-                deviceProfileControls
-            }
-
-            if let error = audioEngine.errorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundColor(.red)
-            }
+        HStack(spacing: 10) {
+            deviceField(title: "Input", symbol: "arrow.right.to.line",
+                        selected: ui.selectedInputID, devices: deviceManager.inputDevices,
+                        items: { deviceItems(input: true) })
+            deviceField(title: "Output", symbol: "display",
+                        selected: ui.selectedOutputID, devices: deviceManager.outputDevices,
+                        items: { deviceItems(input: false) })
         }
     }
 
-    private var deviceProfileControls: some View {
-        HStack {
-            if eqModel.hasDeviceProfile {
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green)
-                        .font(.caption)
-                    Text("Profile saved for \(eqModel.currentDeviceName ?? "device")")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-
-                Spacer()
-
-                Button {
-                    eqModel.deleteCurrentDeviceProfile()
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                .foregroundColor(.red)
-                .help("Delete device profile")
-            } else {
-                HStack(spacing: 4) {
-                    Image(systemName: "circle.dashed")
-                        .foregroundColor(.secondary)
-                        .font(.caption)
-                    Text("No profile for \(eqModel.currentDeviceName ?? "device")")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-
-                Spacer()
-
-                Button {
-                    eqModel.saveCurrentAsDeviceProfile()
-                } label: {
-                    Text("Save Profile")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                .help("Save EQ settings for this device")
-            }
-        }
-    }
-
-    private var footer: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Toggle("Launch at Login", isOn: $launchAtLogin.isEnabled)
-                    .font(.caption)
-                    .toggleStyle(.checkbox)
-                    .help("Automatically start SoundMax when you log in")
-
-                Spacer()
-            }
-
-            HStack {
-                statusIndicator
-
-                Spacer()
-
-                Button("Reset") {
-                    eqModel.reset()
-                }
-                .help("Reset all EQ bands to 0dB (flat)")
-
-                Button(audioEngine.isRunning ? "Stop" : "Start") {
-                    if audioEngine.isRunning {
-                        audioEngine.stop()
-                    } else {
-                        audioEngine.start()
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .help(audioEngine.isRunning ? "Stop audio processing" : "Start audio processing")
-
-                Button("Quit") {
-                    NSApplication.shared.terminate(nil)
-                }
-                .help("Quit SoundMax")
-            }
-        }
-    }
-
-    private var statusIndicator: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(audioEngine.isRunning ? Color.green : Color.red)
-                .frame(width: 8, height: 8)
-
-            Text(audioEngine.isRunning ? "Running" : "Stopped")
-                .font(.caption)
+    private func deviceField(title: String, symbol: String, selected: AudioDeviceID?,
+                             devices: [AudioDevice], items: @escaping () -> [PopupItem]) -> some View {
+        let name = devices.first { $0.id == selected }?.name ?? "Select…"
+        return HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 14))
                 .foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                Text(name)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 11).fill(FlowPalette(scheme).field))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(FlowPalette(scheme).divider))
+        .overlay(PopupOverlay(accessibilityName: "\(title): \(name)", help: name, items: items))
+    }
+
+    private func deviceItems(input: Bool) -> [PopupItem] {
+        deviceManager.refreshDevices()
+        let devices = input ? deviceManager.inputDevices : deviceManager.outputDevices
+        let selected = input ? ui.selectedInputID : ui.selectedOutputID
+        return devices.map { device in
+            PopupItem(title: device.name, checked: device.id == selected) {
+                if input {
+                    ui.selectedInputID = device.id
+                    audioEngine.setInputDevice(device.id)
+                } else {
+                    ui.selectedOutputID = device.id
+                    audioEngine.setOutputDevice(device.id)
+                }
+            }
         }
     }
 
@@ -501,6 +482,7 @@ struct ContentView: View {
     ContentView()
         .environmentObject(AudioEngine())
         .environmentObject(EQModel())
+        .environmentObject(GenreRouter(eqModel: EQModel(), analyzer: SpectrumAnalyzer()))
 }
 #endif
 

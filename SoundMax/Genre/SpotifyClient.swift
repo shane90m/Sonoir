@@ -25,6 +25,7 @@ struct SpotifyNowPlaying {
     let trackName: String
     let artistName: String
     let playlistID: String?
+    let artworkURL: URL?
     let isPlaying: Bool
 }
 
@@ -225,7 +226,9 @@ final class SpotifyClient {
         struct Response: Decodable {
             struct Context: Decodable { let type: String?; let uri: String? }
             struct Artist: Decodable { let name: String? }
-            struct Item: Decodable { let id: String?; let name: String?; let artists: [Artist]? }
+            struct Cover: Decodable { let url: String?; let width: Int? }
+            struct Album: Decodable { let images: [Cover]? }
+            struct Item: Decodable { let id: String?; let name: String?; let artists: [Artist]?; let album: Album? }
             let context: Context?
             let item: Item?
             let is_playing: Bool?
@@ -237,11 +240,16 @@ final class SpotifyClient {
         if response.context?.type == "playlist", let uri = response.context?.uri {
             playlistID = uri.components(separatedBy: ":").last
         }
+        // Smallest cover that is still sharp at 49 pt on a Retina screen.
+        let covers = item.album?.images ?? []
+        let cover = covers.filter { ($0.width ?? 0) >= 98 }.min { ($0.width ?? 0) < ($1.width ?? 0) } ?? covers.first
+
         return SpotifyNowPlaying(
             trackID: id,
             trackName: item.name ?? "",
             artistName: item.artists?.first?.name ?? "",
             playlistID: playlistID,
+            artworkURL: cover?.url.flatMap { URL(string: $0) },
             isPlaying: response.is_playing ?? false
         )
     }

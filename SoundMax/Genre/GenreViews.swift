@@ -1,48 +1,5 @@
 import SwiftUI
 
-/// Compact row in the main SoundMax window.
-struct GenreAutoSection: View {
-    @EnvironmentObject var router: GenreRouter
-    @EnvironmentObject var eqModel: EQModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Toggle("Auto EQ by playlist / genre", isOn: $router.enabled)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                Spacer()
-                Button {
-                    router.showingSettings.toggle()
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .buttonStyle(.borderless)
-                .help("Spotify, ListenBrainz, playlist mapping and curves")
-                .popover(isPresented: $router.showingSettings) {
-                    GenreSettingsView()
-                        .environmentObject(router)
-                        .environmentObject(eqModel)
-                }
-            }
-            if router.enabled {
-                Text(router.status)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if router.adaptiveEnabled && !router.adaptiveNote.isEmpty {
-                    Text(router.adaptiveNote)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-            }
-        }
-    }
-}
-
 /// Settings popover.
 struct GenreSettingsView: View {
     @EnvironmentObject var router: GenreRouter

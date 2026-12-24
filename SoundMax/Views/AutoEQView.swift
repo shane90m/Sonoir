@@ -10,6 +10,7 @@ struct AutoEQView: View {
     // and the Command Line Tools can't expand it.
     @StateObject private var ui = AutoEQViewUIState()
     @EnvironmentObject var eqModel: EQModel
+    @EnvironmentObject var router: GenreRouter
     @StateObject private var autoEQManager = AutoEQManager.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -221,6 +222,7 @@ struct AutoEQView: View {
         autoEQManager.fetchEQ(for: headphone) { result in
             switch result {
             case .success(let bands):
+                router.userDidAdjust()
                 eqModel.bands = bands
                 eqModel.clearPresetSelection()
             case .failure:
@@ -234,6 +236,7 @@ struct AutoEQView: View {
 #Preview {
     AutoEQView()
         .environmentObject(EQModel())
+        .environmentObject(GenreRouter(eqModel: EQModel(), analyzer: SpectrumAnalyzer()))
 }
 #endif
 
