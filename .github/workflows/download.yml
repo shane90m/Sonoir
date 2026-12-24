@@ -12,13 +12,13 @@ permissions:
 
 env:
   VERSION: v12
-  SOURCE_COMMIT: e05ff75   # v12, the last version confirmed working on a Mac
+  SOURCE_COMMIT: e05ff75c09220671a38225d0c69afef8b4833490   # v12, the last version confirmed working on a Mac
 
 jobs:
   build:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
