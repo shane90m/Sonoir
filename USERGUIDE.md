@@ -7,60 +7,20 @@ A complete guide to setting up and using SoundMax, your system-wide audio equali
 ## Table of Contents
 
 1. [Quick Start](#quick-start)
-2. [Installation](#installation)
-3. [Initial Setup](#initial-setup)
-4. [Using the Equalizer](#using-the-equalizer)
-5. [Presets](#presets)
-6. [Per-Device Profiles](#per-device-profiles)
-7. [HDMI Volume Control](#hdmi-volume-control)
-8. [Tips & Best Practices](#tips--best-practices)
-9. [Troubleshooting](#troubleshooting)
-10. [FAQ](#faq)
+2. [Initial Setup](#initial-setup)
+3. [Using the Equalizer](#using-the-equalizer)
+4. [Presets](#presets)
+5. [Per-Device Profiles](#per-device-profiles)
+6. [HDMI Volume Control](#hdmi-volume-control)
+7. [Tips & Best Practices](#tips--best-practices)
+8. [Troubleshooting](#troubleshooting)
+9. [FAQ](#faq)
 
 ---
 
 ## Quick Start
 
-1. Install BlackHole: `brew install blackhole-2ch`
-2. Set system output to "BlackHole 2ch" in System Settings → Sound
-3. Launch SoundMax from Applications
-4. Select your speakers/headphones as Output
-5. Click **Start**
-6. Adjust the EQ sliders to taste
-
----
-
-## Installation
-
-### Step 1: Install BlackHole Audio Driver
-
-BlackHole is a free virtual audio driver that captures system audio for SoundMax to process.
-
-**Using Homebrew (recommended):**
-```bash
-brew install blackhole-2ch
-```
-
-**Manual installation:**
-1. Download from [BlackHole Releases](https://github.com/ExistentialAudio/BlackHole/releases)
-2. Open the installer package
-3. Follow the installation prompts
-4. Restart your Mac if prompted
-
-### Step 2: Install SoundMax
-
-1. Download `SoundMax-Installer.dmg` from the [Releases page](https://github.com/snap-sites/SoundMax/releases)
-2. Open the DMG file
-3. Drag **SoundMax** to the **Applications** folder
-4. Eject the DMG
-
-### Step 3: First Launch
-
-1. Open SoundMax from Applications (or use Spotlight: ⌘+Space, type "SoundMax")
-2. If macOS blocks the app:
-   - Right-click SoundMax → **Open** → **Open**
-   - Or: System Settings → Privacy & Security → Click **Open Anyway**
-3. Grant microphone access when prompted (required to capture audio)
+To install and set up SoundMax+, follow the [step-by-step guide](README.md#install). No Terminal needed.
 
 ---
 
@@ -84,8 +44,7 @@ brew install blackhole-2ch
    - External speakers
    - Audio interface (e.g., Scarlett 2i2)
    - HDMI display speakers
-4. Click **Start**
-5. The status indicator turns **green** when audio is flowing
+4. If you hear nothing, click the gear and choose **Start processing**
 
 ### Audio Signal Path
 
@@ -260,7 +219,7 @@ The volume slider automatically appears when:
 1. **Check system output**: System Settings → Sound → Output should be "BlackHole 2ch"
 2. **Check SoundMax status**: Should show green "Running" indicator
 3. **Check output device**: Make sure your actual speakers are selected in SoundMax
-4. **Restart audio**: Click Stop, wait a moment, click Start
+4. **Restart audio**: In the gear menu choose **Stop processing**, wait a moment, then **Start processing**
 
 ### Sound Only From Some Apps
 
@@ -326,15 +285,15 @@ A: Minimal - typically under 10ms, imperceptible for music listening. For record
 A:
 1. Quit SoundMax
 2. Delete from Applications
-3. Optionally remove BlackHole: `brew uninstall blackhole-2ch`
+3. Optionally remove BlackHole using [its removal steps](https://github.com/ExistentialAudio/BlackHole#uninstallation-instructions)
 4. Reset system audio output to your speakers
 
 ---
 
 ## Need Help?
 
-- **GitHub Issues**: [Report a bug or request a feature](https://github.com/snap-sites/SoundMax/issues)
-- **README**: [Technical documentation](https://github.com/snap-sites/SoundMax#readme)
+- **GitHub Issues**: [Report a bug or request a feature](https://github.com/shane90m/Soundmax-PLUS/issues)
+- **README**: [Technical documentation](https://github.com/shane90m/Soundmax-PLUS#readme)
 
 ---
 
