@@ -220,6 +220,21 @@ final class SpotifyClient {
         return data
     }
 
+    /// Spotify's public lookup for one track's cover. Needs no sign-in, so it covers the case
+    /// where the Web API is unavailable. Returns nil if Spotify has no thumbnail.
+    static func publicCover(trackID: String) async -> URL? {
+        var parts = URLComponents(string: "https://open.spotify.com/oembed")
+        parts?.queryItems = [URLQueryItem(name: "url", value: "https://open.spotify.com/track/" + trackID)]
+        guard let url = parts?.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        struct Embed: Decodable { let thumbnail_url: String? }
+        guard let address = (try? JSONDecoder().decode(Embed.self, from: data))?.thumbnail_url else { return nil }
+        return URL(string: address)
+    }
+
     func currentlyPlaying() async throws -> SpotifyNowPlaying? {
         guard let data = try await get("/me/player/currently-playing") else { return nil }
 

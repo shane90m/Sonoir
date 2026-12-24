@@ -147,6 +147,18 @@ struct ContentView: View {
         items.append(PopupItem(title: audioEngine.isRunning ? "Stop processing" : "Start processing") {
             if audioEngine.isRunning { audioEngine.stop() } else { audioEngine.start() }
         })
+        // Where Spotify and the cover art stand, so a problem isn't silent.
+        items.append(.separator)
+        if !router.isConnected {
+            items.append(PopupItem(title: "Spotify: not connected (playlist rules are off)"))
+        } else if let problem = router.spotifyProblem {
+            items.append(PopupItem(title: "Spotify problem: " + String(problem.prefix(70))))
+        } else {
+            items.append(PopupItem(title: "Spotify: connected"))
+        }
+        if let track = router.track {
+            items.append(PopupItem(title: track.artworkURL == nil ? "Cover art: no address found" : "Cover art: address found"))
+        }
         // What the app is doing, in its own words.
         let diagnostics = [router.enabled ? router.status : "",
                            router.enabled ? router.adaptiveNote : "",

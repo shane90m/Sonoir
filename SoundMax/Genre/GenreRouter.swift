@@ -82,6 +82,8 @@ final class GenreRouter: ObservableObject {
     @Published private(set) var matchSource: String?
     /// The user changed the EQ while Auto EQ is on, and it is still in place.
     @Published private(set) var temporarilyAdjusted = false
+    /// Why the last Spotify Web API check failed; nil while it is working.
+    @Published private(set) var spotifyProblem: String?
     /// True for a few seconds after an automatic change has replaced that adjustment.
     @Published private(set) var adjustmentCleared = false
     private var clearedGeneration = 0
@@ -260,7 +262,16 @@ final class GenreRouter: ObservableObject {
     private func pollForTrackChange() {
         guard enabled, isConnected else { return }
         Task {
-            guard let now = try? await spotify.currentlyPlaying(), now.isPlaying else { return }
+            let playing: SpotifyNowPlaying?
+            do {
+                playing = try await spotify.currentlyPlaying()
+                await MainActor.run { self.spotifyProblem = nil }
+            } catch {
+                let message = error.localizedDescription
+                await MainActor.run { self.spotifyProblem = message }
+                return
+            }
+            guard let now = playing, now.isPlaying else { return }
             let uri = "spotify:track:\(now.trackID)"
             await MainActor.run {
                 self.spotifyPlaying = true
@@ -310,6 +321,11 @@ final class GenreRouter: ObservableObject {
         currentTrackID = trackID
         if track?.id != trackID {
             track = TrackDisplay(id: trackID, title: title, artist: artist, artworkURL: nil)
+            // Cover from the public lookup, so artwork doesn't depend on the sign-in.
+            Task {
+                let cover = await SpotifyClient.publicCover(trackID: trackID)
+                await MainActor.run { self.setArtwork(cover, trackID: trackID) }
+            }
         }
         matchSource = nil
         activity = .identifying
@@ -699,7 +715,8 @@ final class GenreRouter: ObservableObject {
     }
 
     private func setArtwork(_ url: URL?, trackID: String) {
-        guard let url, track?.id == trackID, track?.artworkURL != url else { return }
+        // First address wins, so the same cover doesn't fade in twice.
+        guard let url, track?.id == trackID, track?.artworkURL == nil else { return }
         track?.artworkURL = url
     }
 
