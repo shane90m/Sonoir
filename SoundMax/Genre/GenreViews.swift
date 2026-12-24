@@ -125,7 +125,7 @@ struct GenreSettingsView: View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle("Adapt to each track", isOn: $router.adaptiveEnabled)
                 .font(.headline)
-            Text("Keeps listening through each song and nudges the curve (±3 dB max) towards what's typical for that genre in your own listening. House, deep house and bass music wait until 1:15 so long intros don't mislead it. Learns once per track (at 1:30, or 2:00 for electronic); Chrome/YouTube audio is adjusted but never learned from.")
+            Text("Nudges the curve (±3 dB max) towards what's typical for that genre in your own listening. A new song is checked at 0:12 and every 30 s after; house, deep house and bass music only add bass after 1:15. Songs you've heard for over a minute or so start with their EQ already worked out, and each full play refines it. Chrome/YouTube audio is adjusted but never learned from.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -10,6 +10,7 @@ final class GenreRouter: ObservableObject {
         didSet {
             defaults.set(enabled, forKey: Keys.enabled)
             eqModel.pauseSaving = enabled
+            if !enabled { finishMeasuring() }
             updateAnalyzerActive()
             if enabled { refreshNow() } else { returnToDefault(reason: "Auto EQ off") }
         }
@@ -82,6 +83,8 @@ final class GenreRouter: ObservableObject {
     private var lastTrackURI = ""
     private var requestGeneration = 0
     private let memory = TrackMemory()
+    private var measuringID: String?               // the Spotify track the analyser is currently hearing
+    private var measuringKey: String?              // its curve, once chosen
     private var currentTrackID: String?
     private var fadeTimer: Timer?
     private var spotifyObserver: NSObjectProtocol?
@@ -217,6 +220,8 @@ final class GenreRouter: ObservableObject {
         let trackURI = info["Track ID"] as? String ?? ""
         spotifyPlaying = (state == "Playing")
         lastSpotifyActivity = Date()
+        // Don't let other audio (a video while Spotify is paused) into this track's measurement.
+        if measuringID != nil { analyzer.isActive = spotifyPlaying && adaptiveEnabled }
         guard state == "Playing", !trackURI.isEmpty, trackURI != lastTrackURI else { return }
         lastTrackURI = trackURI
         let trackID = trackURI.components(separatedBy: ":").last ?? trackURI
@@ -233,6 +238,7 @@ final class GenreRouter: ObservableObject {
             await MainActor.run {
                 self.spotifyPlaying = true
                 self.lastSpotifyActivity = Date()
+                self.updateAnalyzerActive()
                 guard uri != self.lastTrackURI else { return }
                 self.lastTrackURI = uri
                 self.evaluate(trackID: now.trackID, artist: now.artistName, title: now.trackName)
@@ -264,6 +270,15 @@ final class GenreRouter: ObservableObject {
     private func evaluate(trackID: String, artist: String, title: String) {
         requestGeneration += 1
         let generation = requestGeneration
+        if trackID != measuringID {
+            // Save what was heard of the last track, and start listening to this one from its
+            // first second, without waiting for the genre lookup.
+            finishMeasuring()
+            adaptiveGeneration += 1          // cancels the last track's pending checks
+            updateAnalyzerActive()
+            analyzer.reset()
+            measuringID = trackID
+        }
         currentTrackID = trackID
         let connected = isConnected
         let mappingSnapshot = mapping
@@ -409,19 +424,58 @@ final class GenreRouter: ObservableObject {
             if !adaptiveEnabled { adaptiveNote = "" }
             return
         }
-        // A track we've finished measuring before: apply its remembered EQ straight away.
-        if let id = currentTrackID, let saved = memory.correction(trackID: id, key: key) {
+        let id = currentTrackID
+        if let id {
+            measuringID = id
+            measuringKey = key
+        }
+
+        // Heard enough of it before: work the correction out again from the stored fingerprint,
+        // against what has been learned since, and hold it steady for the whole song.
+        if let id, let stored = memory.fingerprint(trackID: id), stored.isComplete,
+           references.hasReference(for: key) {
+            let result = references.correction(for: stored.levels, key: key, learn: false)
+            let note = result.note.replacingOccurrences(of: "Adaptive:", with: "Adaptive (from past plays):")
+            applyCorrection(result.correction, base: gains, note: note, duration: 2.0)
+            return
+        }
+        // Saved by v10, no full fingerprint yet: use its saved EQ and measure quietly.
+        if let id, let saved = memory.correction(trackID: id, key: key) {
             let note = AdaptiveReferences.describe(saved).replacingOccurrences(of: "Adaptive:", with: "Adaptive (remembered):")
             applyCorrection(saved, base: gains, note: note, duration: 2.0)
             return
         }
-        analyzer.reset()
-        let plan = Self.checkpoints(for: key)
-        adaptiveNote = plan.first! > 30
-            ? "Adaptive: waiting past the intro (first check at \(Self.clock(plan.first!)))"
-            : "Adaptive: listening…"
-        scheduleCheckpoint(generation: adaptiveGeneration, plan: plan, index: 0, trackStart: Date(),
-                           trackID: currentTrackID)
+        adaptiveNote = "Adaptive: listening…"
+        scheduleCheckpoint(generation: adaptiveGeneration, key: key, after: 12, trackStart: Date())
+    }
+
+    /// Stores the fingerprint of the track that just ended, and learns from it once.
+    private func finishMeasuring() {
+        guard let id = measuringID else { return }
+        let key = measuringKey
+        measuringID = nil
+        measuringKey = nil
+        guard adaptiveEnabled else { return }
+
+        let snapshot = analyzer.snapshot()
+        guard snapshot.frames >= 40 else { return }          // under ~7 s: ignore
+        let merged = TrackMemory.Fingerprint.merge(memory.fingerprint(trackID: id),
+                                                   levels: AdaptiveReferences.relative(snapshot.levels),
+                                                   frames: snapshot.frames)
+        memory.setFingerprint(merged, trackID: id)
+
+        guard let key else { return }
+        // Skipped tracks don't shape the references; each track counts once.
+        let learn = merged.isComplete && !memory.isLearned(trackID: id)
+        let result = references.correction(for: merged.levels, key: key, learn: learn)
+        if references.hasReference(for: key), merged.isComplete {
+            memory.setCorrection(result.correction, trackID: id, key: key)
+        }
+        if learn {
+            references.save()
+            memory.markLearned(trackID: id)
+            updateLearnedSummary()
+        }
     }
 
     private func restartAdaptiveForCurrentTrack() {
@@ -429,76 +483,40 @@ final class GenreRouter: ObservableObject {
         setBase(base, key: adaptiveKey, perTrack: adaptiveKey != "browser")
     }
 
-    /// When to measure, in seconds from the start of the track. The analyser keeps
-    /// accumulating the whole time, so each check sees everything heard so far; louder
-    /// sections (the drop) carry more energy, so they dominate once they arrive.
-    /// Electronic tracks often have long beat-only intros with no bassline, so judging
-    /// them early would boost bass that then lands on the drop. They wait instead.
-    private static func checkpoints(for key: String) -> [TimeInterval] {
-        let electronic: Set<String> = [EQCurve.house.rawValue, EQCurve.deepHouse.rawValue, EQCurve.bassMusic.rawValue]
-        return electronic.contains(key) ? [75, 120, 180] : [12, 45, 90, 150]
-    }
-
-    /// Learn from the track once, at the first check at or after 90 s, so intros
-    /// and skipped tracks don't shape your references.
-    private static let learnAfter: TimeInterval = 90
-
-    private static func clock(_ seconds: TimeInterval) -> String {
-        let s = Int(seconds)
-        return String(format: "%d:%02d", s / 60, s % 60)
-    }
-
-    private func scheduleCheckpoint(generation: Int, plan: [TimeInterval], index: Int, trackStart: Date,
-                                    trackID: String?) {
-        guard index < plan.count else { return }
-        let delay = max(1, plan[index] - Date().timeIntervalSince(trackStart))
+    /// A new or barely-heard track is checked at 12 s and then every 30 s until it ends.
+    /// The analyser keeps accumulating, so each check covers everything heard so far.
+    /// Electronic tracks often open with beats and no bassline, so bass boosts wait until 1:15.
+    private func scheduleCheckpoint(generation: Int, key: String, after delay: TimeInterval, trackStart: Date) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self,
                   generation == self.adaptiveGeneration,
                   self.enabled, self.adaptiveEnabled,
                   let base = self.baseGains else { return }
-            let isLast = index == plan.count - 1
-            let snapshot = self.analyzer.snapshot()
+            let elapsed = Date().timeIntervalSince(trackStart)
+            guard elapsed < 20 * 60 else { return }          // long mixes: stop after 20 minutes
+            self.scheduleCheckpoint(generation: generation, key: key, after: 30, trackStart: trackStart)
 
             // Need ~7 s of actual (non-silent) audio before judging anything.
-            guard snapshot.frames >= 40 else {
-                if isLast {
-                    self.adaptiveNote = "Adaptive: not enough audio to measure"
-                } else {
-                    self.scheduleCheckpoint(generation: generation, plan: plan, index: index + 1,
-                                            trackStart: trackStart, trackID: trackID)
-                }
-                return
-            }
+            let snapshot = self.analyzer.snapshot()
+            guard snapshot.frames >= 40 else { return }
 
-            let pastLearnPoint = plan[index] >= Self.learnAfter
-            let alreadyLearned = plan[..<index].contains { $0 >= Self.learnAfter }
-                || (trackID.map { self.memory.isLearned(trackID: $0) } ?? false)
-            let learn = pastLearnPoint && !alreadyLearned
-            let hadReference = self.references.hasReference(for: self.adaptiveKey)
-            let result = self.references.correction(for: snapshot.levels, key: self.adaptiveKey, learn: learn)
-            if learn {
-                self.references.save()
-                self.updateLearnedSummary()
-                if let id = trackID { self.memory.markLearned(trackID: id) }
-            }
-            // Remember the finished answer (only once there is a reference to compare against).
-            if pastLearnPoint, hadReference, let id = trackID {
-                self.memory.setCorrection(result.correction, trackID: id, key: self.adaptiveKey)
+            let result = self.references.correction(for: snapshot.levels, key: key, learn: false)
+            var target = result.correction
+            var note = result.note
+            let electronic: Set<String> = [EQCurve.house.rawValue, EQCurve.deepHouse.rawValue, EQCurve.bassMusic.rawValue]
+            if electronic.contains(key), elapsed < 75, self.references.hasReference(for: key) {
+                for band in 0..<3 { target[band] = min(0, target[band]) }
+                note = AdaptiveReferences.describe(target)
             }
 
             // Only move the EQ when the estimate has really changed, and glide slowly mid-track.
-            let biggestChange = zip(result.correction, self.correction).map { abs($0 - $1) }.max() ?? 0
-            let firstCheck = self.correction == AdaptiveReferences.zeros
-            if firstCheck || biggestChange >= 0.5 {
-                self.applyCorrection(result.correction, base: base, note: result.note,
-                                     duration: firstCheck ? 2.0 : 4.0)
+            let biggestChange = zip(target, self.correction).map { abs($0 - $1) }.max() ?? 0
+            let firstMove = self.correction == AdaptiveReferences.zeros
+            if biggestChange >= 0.5 {
+                self.applyCorrection(target, base: base, note: note, duration: firstMove ? 2.0 : 5.0)
             } else {
-                self.adaptiveNote = result.note
+                self.adaptiveNote = note
             }
-
-            self.scheduleCheckpoint(generation: generation, plan: plan, index: index + 1,
-                                            trackStart: trackStart, trackID: trackID)
         }
     }
 
@@ -516,6 +534,8 @@ final class GenreRouter: ObservableObject {
         guard !spotifyPlaying, Date().timeIntervalSince(lastSpotifyActivity) > 20 else { return }
 
         if adaptiveKey != "browser" || baseGains == nil {
+            finishMeasuring()
+            updateAnalyzerActive()
             activeCurve = nil
             currentTrackID = nil
             status = "Normal curve — not playing from Spotify"
@@ -554,6 +574,7 @@ final class GenreRouter: ObservableObject {
     }
 
     func resetLearning() {
+        finishMeasuring()
         references.reset()
         memory.clearLearning()
         updateLearnedSummary()

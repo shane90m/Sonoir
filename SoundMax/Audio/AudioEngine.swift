@@ -12,6 +12,25 @@ class AudioEngine: ObservableObject {
     private var ringBuffer: RingBuffer?
     private let bufferSize: UInt32 = 4096
 
+    // Capture buffers for the input callback, allocated once per start so the audio
+    // thread never allocates.
+    private var captureList: UnsafeMutableAudioBufferListPointer?
+    private let captureCapacity: UInt32 = 16384
+
+    private var limiter: Limiter?
+    private static let preampKey = "headroom_preamp_db"
+
+    /// Optional fixed cut before the limiter, in dB (0, -3 or -6). 0 by default.
+    @Published var preampDB: Float = UserDefaults.standard.float(forKey: AudioEngine.preampKey) {
+        didSet {
+            UserDefaults.standard.set(preampDB, forKey: Self.preampKey)
+            limiter?.setPreamp(dB: preampDB)
+        }
+    }
+
+    /// How much the limiter has turned down since the last call, in dB.
+    func takeLimiterReductionDB() -> Float { limiter?.takeReductionDB() ?? 0 }
+
     @Published var isRunning = false
     @Published var selectedInputDeviceID: AudioDeviceID?
     @Published var selectedOutputDeviceID: AudioDeviceID?
@@ -245,6 +264,14 @@ class AudioEngine: ObservableObject {
             // Initialize ring buffer
             ringBuffer = RingBuffer(channels: 2, bytesPerFrame: 8, capacityFrames: bufferSize * 4)
 
+            let list = AudioBufferList.allocate(maximumBuffers: 2)
+            for i in 0..<2 {
+                list[i] = AudioBuffer(mNumberChannels: 1, mDataByteSize: captureCapacity * 4,
+                                      mData: malloc(Int(captureCapacity) * 4))
+            }
+            captureList = list
+            limiter = Limiter(sampleRate: workingSampleRate, preampDB: preampDB)
+
             // Create input unit (captures from BlackHole)
             inputUnit = try createInputUnit(deviceID: inputDeviceID, format: &streamFormat)
 
@@ -457,6 +484,12 @@ class AudioEngine: ObservableObject {
         }
         parametricEQ = nil
         ringBuffer = nil
+        limiter = nil
+        if let list = captureList {
+            for buffer in list { free(buffer.mData) }
+            free(list.unsafeMutablePointer)
+            captureList = nil
+        }
     }
 
     // Called when input data is available from BlackHole
@@ -470,12 +503,10 @@ class AudioEngine: ObservableObject {
     ) -> OSStatus {
         guard let inputUnit = inputUnit, let ringBuffer = ringBuffer else { return noErr }
 
-        // Allocate buffer for input - 2 separate buffers for non-interleaved stereo
-        let bufferList = AudioBufferList.allocate(maximumBuffers: 2)
+        guard let bufferList = captureList, inNumberFrames <= captureCapacity else { return noErr }
+        // AudioUnitRender can change the sizes, so set them every time.
         for i in 0..<2 {
-            bufferList[i].mNumberChannels = 1
             bufferList[i].mDataByteSize = inNumberFrames * 4
-            bufferList[i].mData = malloc(Int(inNumberFrames * 4))
         }
 
         // Render input
@@ -483,11 +514,6 @@ class AudioEngine: ObservableObject {
 
         if status == noErr {
             ringBuffer.store(bufferList.unsafeMutablePointer, frameCount: inNumberFrames)
-        }
-
-        // Free buffers
-        for i in 0..<2 {
-            free(bufferList[i].mData)
         }
 
         return status
@@ -538,15 +564,12 @@ class AudioEngine: ObservableObject {
             }
         }
 
-        // Apply software volume
-        let volume = softwareVolume
-        if volume < 1.0 {
+        // Preamp, software volume and safety limiter, last in the chain.
+        if let limiter {
             let bufferListPtr = UnsafeMutableAudioBufferListPointer(ioData)
-            for buffer in bufferListPtr {
-                guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
-                for i in 0..<Int(inNumberFrames) {
-                    data[i] *= volume
-                }
+            if bufferListPtr.count > 0, let left = bufferListPtr[0].mData?.assumingMemoryBound(to: Float.self) {
+                let right = bufferListPtr.count > 1 ? bufferListPtr[1].mData?.assumingMemoryBound(to: Float.self) : nil
+                limiter.process(left: left, right: right, count: Int(inNumberFrames), volume: softwareVolume)
             }
         }
 

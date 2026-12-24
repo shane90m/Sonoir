@@ -34,6 +34,8 @@ struct ContentView: View {
                 volumeControl
             }
 
+            HeadroomRow(engine: audioEngine)
+
             Divider()
 
             presetControls
