@@ -19,6 +19,16 @@ class EQModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private let profileManager = DeviceProfileManager.shared
     private var isLoadingProfile = false
+    // Auto EQ changes shouldn't overwrite your saved settings or device profile.
+    private var suppressSavesUntil = Date.distantPast
+    /// True while Auto EQ is on: slider changes are temporary and don't touch your normal curve.
+    var pauseSaving = false
+
+    /// Used by Auto EQ: moves the sliders without saving them as your normal curve.
+    func applyAutomatic(_ newBands: [Float]) {
+        suppressSavesUntil = Date().addingTimeInterval(1.0)
+        bands = newBands
+    }
 
     init() {
         loadSettings()
@@ -91,7 +101,9 @@ class EQModel: ObservableObject {
     }
 
     private func autoSaveToDeviceProfile() {
-        guard autoSaveEnabled,
+        guard Date() >= suppressSavesUntil,
+              !pauseSaving,
+              autoSaveEnabled,
               !isLoadingProfile,
               hasDeviceProfile,
               let uid = currentDeviceUID,
@@ -129,6 +141,7 @@ class EQModel: ObservableObject {
     }
 
     private func saveSettings() {
+        guard Date() >= suppressSavesUntil, !pauseSaving else { return }
         UserDefaults.standard.set(bands, forKey: "eq_bands")
         UserDefaults.standard.set(isEnabled, forKey: "eq_enabled")
         if let preset = selectedBuiltInPreset {
@@ -152,3 +165,4 @@ class EQModel: ObservableObject {
         }
     }
 }
+

@@ -86,3 +86,4 @@ class PresetManager: ObservableObject {
         }
     }
 }
+

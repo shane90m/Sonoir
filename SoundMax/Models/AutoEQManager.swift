@@ -398,3 +398,4 @@ enum AutoEQError: LocalizedError {
         }
     }
 }
+

@@ -1,0 +1,666 @@
+import Foundation
+import SwiftUI
+import Combine
+
+/// Watches Spotify, works out the right curve for each track, and fades the EQ to it.
+/// Order of decision: playlist rule → ListenBrainz track tags → Discogs styles → MusicBrainz artist tags → your normal device profile.
+final class GenreRouter: ObservableObject {
+    // Settings (persisted)
+    @Published var enabled: Bool = false {
+        didSet {
+            defaults.set(enabled, forKey: Keys.enabled)
+            eqModel.pauseSaving = enabled
+            updateAnalyzerActive()
+            if enabled { refreshNow() } else { returnToDefault(reason: "Auto EQ off") }
+        }
+    }
+    @Published var clientID: String = "" {
+        didSet {
+            defaults.set(clientID, forKey: Keys.clientID)
+            spotify.clientID = clientID
+        }
+    }
+
+    /// ListenBrainz user token (kept in the keychain).
+    @Published var listenBrainzToken: String = "" {
+        didSet {
+            let token = listenBrainzToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if token.isEmpty { Keychain.delete("listenbrainz_token") } else { Keychain.save("listenbrainz_token", token) }
+        }
+    }
+
+    /// Discogs personal token (kept in the keychain). Best source for niche electronic music.
+    @Published var discogsToken: String = "" {
+        didSet {
+            let token = discogsToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if token.isEmpty { Keychain.delete("discogs_token") } else { Keychain.save("discogs_token", token) }
+        }
+    }
+
+    /// Measure each track and nudge the curve to suit that recording.
+    @Published var adaptiveEnabled: Bool = true {
+        didSet {
+            defaults.set(adaptiveEnabled, forKey: Keys.adaptive)
+            updateAnalyzerActive()
+            if adaptiveEnabled {
+                restartAdaptiveForCurrentTrack()
+            } else if let base = baseGains {
+                applyCorrection(AdaptiveReferences.zeros, base: base, note: "", duration: 1.2)
+            }
+        }
+    }
+    @Published var adaptiveNote = ""
+    @Published var learnedSummary = ""
+
+    // State shown in the UI
+    @Published var isConnected = false
+    @Published var isConnecting = false
+    @Published var status = "Off"
+    @Published var lastError: String?
+    @Published var activeCurve: EQCurve?
+    @Published var playlistNames: [String] = []
+    @Published var showingSettings = false
+    @Published var editingCurve: EQCurve = .house
+    @Published private(set) var mapping: [String: String] = [:]   // lowercased playlist name -> rule
+    @Published private(set) var curves: [String: [Float]] = [:]   // curve rawValue -> gains
+    @Published private(set) var fallbacks: [String: String] = [:] // lowercased playlist name -> curve rawValue
+
+    private let eqModel: EQModel
+    private let analyzer: SpectrumAnalyzer
+    private var references = AdaptiveReferences.load()
+    private var baseGains: [Float]?                // curve before the per-track correction
+    private var correction = AdaptiveReferences.zeros
+    private var adaptiveKey = "default"
+    private var adaptiveGeneration = 0
+    private var spotifyPlaying = false
+    private var lastSpotifyActivity = Date.distantPast
+    private var continuousTimer: Timer?
+    private let spotify = SpotifyClient()
+    private let defaults = UserDefaults.standard
+    private var playlistIDToName: [String: String] = [:]
+    private var lastPlaylistFetch = Date.distantPast
+    private var lastTrackURI = ""
+    private var requestGeneration = 0
+    private let memory = TrackMemory()
+    private var currentTrackID: String?
+    private var fadeTimer: Timer?
+    private var spotifyObserver: NSObjectProtocol?
+    private var pollTimer: Timer?
+
+    private enum Keys {
+        static let enabled = "genre_enabled"
+        static let clientID = "genre_spotify_client_id"
+        static let mapping = "genre_playlist_mapping"
+        static let curves = "genre_curves"
+        static let adaptive = "genre_adaptive"
+        static let fallbacks = "genre_playlist_fallbacks"
+    }
+
+    init(eqModel: EQModel, analyzer: SpectrumAnalyzer) {
+        self.eqModel = eqModel
+        self.analyzer = analyzer
+
+        // Property observers don't fire during init, so these just load.
+        enabled = defaults.bool(forKey: Keys.enabled)
+        eqModel.pauseSaving = enabled
+        adaptiveEnabled = defaults.object(forKey: Keys.adaptive) as? Bool ?? true
+        analyzer.isActive = enabled && adaptiveEnabled
+        clientID = defaults.string(forKey: Keys.clientID) ?? ""
+        listenBrainzToken = Keychain.read("listenbrainz_token") ?? ""
+        discogsToken = Keychain.read("discogs_token") ?? ""
+        spotify.clientID = clientID
+        isConnected = spotify.hasRefreshToken
+
+        mapping = Self.loadJSON([String: String].self, key: Keys.mapping)
+            ?? Dictionary(uniqueKeysWithValues: PlaylistRule.defaults.map { ($0.name.lowercased(), $0.rule) })
+        curves = Self.loadJSON([String: [Float]].self, key: Keys.curves)
+            ?? Dictionary(uniqueKeysWithValues: EQCurve.allCases.map { ($0.rawValue, $0.defaultGains) })
+        fallbacks = Self.loadJSON([String: String].self, key: Keys.fallbacks) ?? PlaylistRule.defaultFallbacks
+        playlistNames = PlaylistRule.defaults.map { $0.name }
+
+        // Spotify's desktop app announces every play/pause/track change.
+        spotifyObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.spotify.client.PlaybackStateChanged"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            self?.handleSpotifyNotification(note)
+        }
+
+        // Backup in case a track-change announcement is missed.
+        let poll = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
+            self?.pollForTrackChange()
+        }
+        RunLoop.main.add(poll, forMode: .common)
+        pollTimer = poll
+
+        // Adaptive EQ for audio that isn't from Spotify (Chrome, YouTube…).
+        let continuous = Timer(timeInterval: 20.0, repeats: true) { [weak self] _ in
+            self?.continuousTick()
+        }
+        RunLoop.main.add(continuous, forMode: .common)
+        continuousTimer = continuous
+        updateLearnedSummary()
+
+        if enabled {
+            status = "Waiting for Spotify…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.loadPlaylists(force: true)
+                self?.refreshNow()
+            }
+        }
+    }
+
+    deinit {
+        pollTimer?.invalidate()
+        continuousTimer?.invalidate()
+        if let observer = spotifyObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+    }
+
+    // MARK: - Spotify connection
+
+    func connectOrDisconnect() {
+        if isConnected {
+            spotify.disconnect()
+            isConnected = false
+            status = enabled ? "Spotify disconnected — using genre tags only" : "Off"
+            return
+        }
+        isConnecting = true
+        lastError = nil
+        Task {
+            do {
+                try await spotify.connect()
+                await MainActor.run {
+                    self.isConnecting = false
+                    self.isConnected = true
+                    self.loadPlaylists(force: true)
+                    self.refreshNow()
+                }
+            } catch {
+                await MainActor.run {
+                    self.isConnecting = false
+                    self.lastError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func loadPlaylists(force: Bool = false) {
+        guard isConnected else { return }
+        guard force || Date().timeIntervalSince(lastPlaylistFetch) > 60 else { return }
+        lastPlaylistFetch = Date()
+        Task {
+            do {
+                let lists = try await spotify.myPlaylists()
+                await MainActor.run {
+                    self.playlistIDToName = lists
+                    var names = Set(lists.values)
+                    // Keep your configured playlists visible even if not returned.
+                    for entry in PlaylistRule.defaults { names.insert(entry.name) }
+                    self.playlistNames = names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                }
+            } catch {
+                await MainActor.run { self.lastError = error.localizedDescription }
+            }
+        }
+    }
+
+    // MARK: - Track changes
+
+    private func handleSpotifyNotification(_ note: Notification) {
+        guard enabled else { return }
+        let info = note.userInfo ?? [:]
+        let state = info["Player State"] as? String ?? ""
+        let trackURI = info["Track ID"] as? String ?? ""
+        spotifyPlaying = (state == "Playing")
+        lastSpotifyActivity = Date()
+        guard state == "Playing", !trackURI.isEmpty, trackURI != lastTrackURI else { return }
+        lastTrackURI = trackURI
+        let trackID = trackURI.components(separatedBy: ":").last ?? trackURI
+        let artist = info["Artist"] as? String ?? ""
+        let title = info["Name"] as? String ?? ""
+        evaluate(trackID: trackID, artist: artist, title: title)
+    }
+
+    private func pollForTrackChange() {
+        guard enabled, isConnected else { return }
+        Task {
+            guard let now = try? await spotify.currentlyPlaying(), now.isPlaying else { return }
+            let uri = "spotify:track:\(now.trackID)"
+            await MainActor.run {
+                self.spotifyPlaying = true
+                self.lastSpotifyActivity = Date()
+                guard uri != self.lastTrackURI else { return }
+                self.lastTrackURI = uri
+                self.evaluate(trackID: now.trackID, artist: now.artistName, title: now.trackName)
+            }
+        }
+    }
+
+    /// Re-check what's playing now (used when turning on, or after connecting).
+    func refreshNow() {
+        guard enabled else { return }
+        guard isConnected else {
+            status = "Waiting for next track…"
+            return
+        }
+        Task {
+            guard let now = try? await spotify.currentlyPlaying(), now.isPlaying else {
+                await MainActor.run { self.status = "Waiting for Spotify to play…" }
+                return
+            }
+            await MainActor.run {
+                self.spotifyPlaying = true
+                self.lastSpotifyActivity = Date()
+                self.lastTrackURI = "spotify:track:\(now.trackID)"
+                self.evaluate(trackID: now.trackID, artist: now.artistName, title: now.trackName)
+            }
+        }
+    }
+
+    private func evaluate(trackID: String, artist: String, title: String) {
+        requestGeneration += 1
+        let generation = requestGeneration
+        currentTrackID = trackID
+        let connected = isConnected
+        let mappingSnapshot = mapping
+        let fallbackSnapshot = fallbacks
+        let lbToken = listenBrainzToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let discogsKey = discogsToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        status = "Checking \(artist)…"
+
+        Task {
+            // 1. Which playlist is this playing from?
+            var playlistID: String?
+            if connected {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                for _ in 0..<3 {
+                    if let now = try? await self.spotify.currentlyPlaying(), now.trackID == trackID {
+                        playlistID = now.playlistID
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                }
+            }
+
+            var playlistName: String?
+            if let id = playlistID {
+                playlistName = await self.playlistName(for: id)
+            }
+
+            if let name = playlistName {
+                let rule = mappingSnapshot[name.lowercased()] ?? PlaylistRule.byGenre
+                if rule == PlaylistRule.ignore {
+                    await self.finish(generation: generation, curve: nil, reason: name)
+                    return
+                }
+                if let curve = EQCurve(rawValue: rule) {
+                    await self.finish(generation: generation, curve: curve, reason: name)
+                    return
+                }
+            }
+
+            // 2. Per-track genre tags: ListenBrainz (track + album + artist), Discogs (release styles),
+            //    then MusicBrainz (artist).
+            var seenTags: [String] = []
+            if !artist.isEmpty {
+                if !lbToken.isEmpty {
+                    var tags = self.memory.tags(trackID: trackID, source: "lb") ?? []
+                    if tags.isEmpty {
+                        tags = await ListenBrainz.genreTags(artist: artist, title: title, token: lbToken)
+                        self.memory.setTags(tags, trackID: trackID, source: "lb")
+                    }
+                    seenTags = tags
+                    if let match = GenreRules.curve(forTags: tags) {
+                        await self.finish(generation: generation, curve: match.curve, reason: "\(artist) · \(match.tag)")
+                        return
+                    }
+                }
+                if !discogsKey.isEmpty {
+                    var styles = self.memory.tags(trackID: trackID, source: "discogs") ?? []
+                    if styles.isEmpty {
+                        styles = await Discogs.genreTags(artist: artist, title: title, token: discogsKey)
+                        self.memory.setTags(styles, trackID: trackID, source: "discogs")
+                    }
+                    if seenTags.isEmpty { seenTags = styles }
+                    if let match = GenreRules.curve(forTags: styles) {
+                        await self.finish(generation: generation, curve: match.curve,
+                                          reason: "\(artist) · \(match.tag) (Discogs)")
+                        return
+                    }
+                }
+                var artistTags = self.memory.tags(trackID: trackID, source: "mb") ?? []
+                if artistTags.isEmpty {
+                    artistTags = await MusicBrainz.genreTags(artist: artist)
+                    self.memory.setTags(artistTags, trackID: trackID, source: "mb")
+                }
+                if seenTags.isEmpty { seenTags = artistTags }
+                if let match = GenreRules.curve(forTags: artistTags) {
+                    await self.finish(generation: generation, curve: match.curve, reason: "\(artist) · \(match.tag)")
+                    return
+                }
+            }
+
+            // 3. Nothing matched: use the playlist's fallback curve if it has one.
+            let shown = seenTags.prefix(4).joined(separator: ", ")
+            if let name = playlistName,
+               let raw = fallbackSnapshot[name.lowercased()],
+               let curve = EQCurve(rawValue: raw) {
+                let why = shown.isEmpty ? "no tags for \(artist)" : "no match (\(shown))"
+                await self.finish(generation: generation, curve: curve, reason: "\(name) fallback · \(why)")
+                return
+            }
+            await self.finish(generation: generation, curve: nil,
+                              reason: shown.isEmpty ? "no tags found for \(artist)" : "no match for \(artist) (\(shown))")
+        }
+    }
+
+    private func playlistName(for id: String) async -> String? {
+        let cached = await MainActor.run { self.playlistIDToName[id] }
+        if let cached { return cached }
+        // Unknown playlist: refresh the list once and try again.
+        if let lists = try? await spotify.myPlaylists() {
+            await MainActor.run { self.playlistIDToName = lists }
+            return lists[id]
+        }
+        return nil
+    }
+
+    private func finish(generation: Int, curve: EQCurve?, reason: String) async {
+        await MainActor.run {
+            guard generation == self.requestGeneration, self.enabled else { return }
+            if let curve {
+                self.activeCurve = curve
+                self.status = "\(curve.title) — \(reason)"
+                self.setBase(self.gains(for: curve), key: curve.rawValue, perTrack: true)
+            } else {
+                self.returnToDefault(reason: reason)
+            }
+        }
+    }
+
+    // MARK: - Applying curves
+
+    private func returnToDefault(reason: String) {
+        activeCurve = nil
+        status = enabled ? "Normal curve — \(reason)" : "Off"
+        let gains = deviceDefaultGains() ?? zip(eqModel.bands, correction).map { $0 - $1 }
+        setBase(gains, key: "default", perTrack: enabled)
+        if !enabled { adaptiveNote = "" }
+    }
+
+    // MARK: - Adaptive (per-track) correction
+
+    private func updateAnalyzerActive() {
+        analyzer.isActive = enabled && adaptiveEnabled
+    }
+
+    /// New base curve for a new track: drop the old correction, then measure this track.
+    private func setBase(_ gains: [Float], key: String, perTrack: Bool) {
+        baseGains = gains
+        adaptiveKey = key
+        correction = AdaptiveReferences.zeros
+        adaptiveGeneration += 1
+        fade(to: gains)
+        guard perTrack, enabled, adaptiveEnabled else {
+            if !adaptiveEnabled { adaptiveNote = "" }
+            return
+        }
+        // A track we've finished measuring before: apply its remembered EQ straight away.
+        if let id = currentTrackID, let saved = memory.correction(trackID: id, key: key) {
+            let note = AdaptiveReferences.describe(saved).replacingOccurrences(of: "Adaptive:", with: "Adaptive (remembered):")
+            applyCorrection(saved, base: gains, note: note, duration: 2.0)
+            return
+        }
+        analyzer.reset()
+        let plan = Self.checkpoints(for: key)
+        adaptiveNote = plan.first! > 30
+            ? "Adaptive: waiting past the intro (first check at \(Self.clock(plan.first!)))"
+            : "Adaptive: listening…"
+        scheduleCheckpoint(generation: adaptiveGeneration, plan: plan, index: 0, trackStart: Date(),
+                           trackID: currentTrackID)
+    }
+
+    private func restartAdaptiveForCurrentTrack() {
+        guard enabled, let base = baseGains else { return }
+        setBase(base, key: adaptiveKey, perTrack: adaptiveKey != "browser")
+    }
+
+    /// When to measure, in seconds from the start of the track. The analyser keeps
+    /// accumulating the whole time, so each check sees everything heard so far; louder
+    /// sections (the drop) carry more energy, so they dominate once they arrive.
+    /// Electronic tracks often have long beat-only intros with no bassline, so judging
+    /// them early would boost bass that then lands on the drop. They wait instead.
+    private static func checkpoints(for key: String) -> [TimeInterval] {
+        let electronic: Set<String> = [EQCurve.house.rawValue, EQCurve.deepHouse.rawValue, EQCurve.bassMusic.rawValue]
+        return electronic.contains(key) ? [75, 120, 180] : [12, 45, 90, 150]
+    }
+
+    /// Learn from the track once, at the first check at or after 90 s, so intros
+    /// and skipped tracks don't shape your references.
+    private static let learnAfter: TimeInterval = 90
+
+    private static func clock(_ seconds: TimeInterval) -> String {
+        let s = Int(seconds)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    private func scheduleCheckpoint(generation: Int, plan: [TimeInterval], index: Int, trackStart: Date,
+                                    trackID: String?) {
+        guard index < plan.count else { return }
+        let delay = max(1, plan[index] - Date().timeIntervalSince(trackStart))
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self,
+                  generation == self.adaptiveGeneration,
+                  self.enabled, self.adaptiveEnabled,
+                  let base = self.baseGains else { return }
+            let isLast = index == plan.count - 1
+            let snapshot = self.analyzer.snapshot()
+
+            // Need ~7 s of actual (non-silent) audio before judging anything.
+            guard snapshot.frames >= 40 else {
+                if isLast {
+                    self.adaptiveNote = "Adaptive: not enough audio to measure"
+                } else {
+                    self.scheduleCheckpoint(generation: generation, plan: plan, index: index + 1,
+                                            trackStart: trackStart, trackID: trackID)
+                }
+                return
+            }
+
+            let pastLearnPoint = plan[index] >= Self.learnAfter
+            let alreadyLearned = plan[..<index].contains { $0 >= Self.learnAfter }
+                || (trackID.map { self.memory.isLearned(trackID: $0) } ?? false)
+            let learn = pastLearnPoint && !alreadyLearned
+            let hadReference = self.references.hasReference(for: self.adaptiveKey)
+            let result = self.references.correction(for: snapshot.levels, key: self.adaptiveKey, learn: learn)
+            if learn {
+                self.references.save()
+                self.updateLearnedSummary()
+                if let id = trackID { self.memory.markLearned(trackID: id) }
+            }
+            // Remember the finished answer (only once there is a reference to compare against).
+            if pastLearnPoint, hadReference, let id = trackID {
+                self.memory.setCorrection(result.correction, trackID: id, key: self.adaptiveKey)
+            }
+
+            // Only move the EQ when the estimate has really changed, and glide slowly mid-track.
+            let biggestChange = zip(result.correction, self.correction).map { abs($0 - $1) }.max() ?? 0
+            let firstCheck = self.correction == AdaptiveReferences.zeros
+            if firstCheck || biggestChange >= 0.5 {
+                self.applyCorrection(result.correction, base: base, note: result.note,
+                                     duration: firstCheck ? 2.0 : 4.0)
+            } else {
+                self.adaptiveNote = result.note
+            }
+
+            self.scheduleCheckpoint(generation: generation, plan: plan, index: index + 1,
+                                            trackStart: trackStart, trackID: trackID)
+        }
+    }
+
+    private func applyCorrection(_ newCorrection: [Float], base: [Float], note: String, duration: Double) {
+        correction = newCorrection
+        adaptiveNote = note
+        let target = zip(base, newCorrection).map { max(-12, min(12, $0 + $1)) }
+        fade(to: target, duration: duration)
+    }
+
+    /// Non-Spotify audio has no track changes to hook into, so re-measure every 20 s
+    /// and only move the EQ when the sound has clearly changed (≥1 dB in some band).
+    private func continuousTick() {
+        guard enabled, adaptiveEnabled else { return }
+        guard !spotifyPlaying, Date().timeIntervalSince(lastSpotifyActivity) > 20 else { return }
+
+        if adaptiveKey != "browser" || baseGains == nil {
+            activeCurve = nil
+            currentTrackID = nil
+            status = "Normal curve — not playing from Spotify"
+            lastTrackURI = ""      // so resuming Spotify re-applies the right curve
+            setBase(deviceDefaultGains() ?? eqModel.bands, key: "browser", perTrack: false)
+            analyzer.reset()
+            adaptiveNote = "Adaptive: listening…"
+            return
+        }
+
+        let snapshot = analyzer.snapshot()
+        guard snapshot.frames >= 60, let base = baseGains else { return }
+        analyzer.reset()
+        // Compare against your overall library; don't learn from browser audio (could be speech).
+        let result = references.correction(for: snapshot.levels, key: AdaptiveReferences.globalKey, learn: false)
+        let change = zip(result.correction, correction).map { abs($0 - $1) }.max() ?? 0
+        if change >= 1.0 {
+            applyCorrection(result.correction, base: base, note: result.note, duration: 3.0)
+        } else if adaptiveNote == "Adaptive: listening…" {
+            adaptiveNote = result.note
+        }
+    }
+
+    private func updateLearnedSummary() {
+        let total = references.totalTracks
+        guard total > 0 else {
+            learnedSummary = "Nothing learned yet. It needs \(AdaptiveReferences.minTracks) tracks to start."
+            return
+        }
+        let perCurve = EQCurve.allCases.compactMap { curve -> String? in
+            let n = references.count(for: curve.rawValue)
+            return n > 0 ? "\(curve.title) \(n)" : nil
+        }
+        learnedSummary = "Learned from \(total) tracks" + (perCurve.isEmpty ? "" : ": " + perCurve.joined(separator: ", "))
+            + " · \(memory.count) tracks remembered"
+    }
+
+    func resetLearning() {
+        references.reset()
+        memory.clearLearning()
+        updateLearnedSummary()
+        restartAdaptiveForCurrentTrack()
+    }
+
+    /// Your normal curve = the profile saved for the current output (e.g. LG ULTRAFINE).
+    private func deviceDefaultGains() -> [Float]? {
+        guard let uid = eqModel.currentDeviceUID,
+              let profile = DeviceProfileManager.shared.profile(for: uid) else { return nil }
+        return profile.eqBands.map { Float($0) }
+    }
+
+    func gains(for curve: EQCurve) -> [Float] {
+        let stored = curves[curve.rawValue] ?? curve.defaultGains
+        return stored.count == 10 ? stored : curve.defaultGains
+    }
+
+    /// Glides the sliders to the new curve over ~1.2s so there's no click or jump.
+    private func fade(to target: [Float], duration: Double = 1.2) {
+        fadeTimer?.invalidate()
+        let start = eqModel.bands
+        guard start.count == target.count else {
+            eqModel.applyAutomatic(target)
+            return
+        }
+        if zip(start, target).allSatisfy({ abs($0 - $1) < 0.01 }) { return }
+
+        let steps = 24
+        var step = 0
+        let timer = Timer(timeInterval: duration / Double(steps), repeats: true) { [weak self] timer in
+            step += 1
+            let fraction = Float(step) / Float(steps)
+            let bands = zip(start, target).map { $0 + ($1 - $0) * fraction }
+            self?.eqModel.applyAutomatic(bands)
+            if step >= steps { timer.invalidate() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fadeTimer = timer
+    }
+
+    // MARK: - Editing
+
+    func rule(forPlaylist name: String) -> String {
+        mapping[name.lowercased()] ?? PlaylistRule.byGenre
+    }
+
+    func setRule(_ rule: String, forPlaylist name: String) {
+        mapping[name.lowercased()] = rule
+        Self.saveJSON(mapping, key: Keys.mapping)
+        refreshNow()
+    }
+
+    func ruleBinding(for name: String) -> Binding<String> {
+        Binding(
+            get: { self.rule(forPlaylist: name) },
+            set: { self.setRule($0, forPlaylist: name) }
+        )
+    }
+
+    func fallbackBinding(for name: String) -> Binding<String> {
+        Binding(
+            get: { self.fallbacks[name.lowercased()] ?? PlaylistRule.ignore },
+            set: { value in
+                if value == PlaylistRule.ignore {
+                    self.fallbacks.removeValue(forKey: name.lowercased())
+                } else {
+                    self.fallbacks[name.lowercased()] = value
+                }
+                Self.saveJSON(self.fallbacks, key: Keys.fallbacks)
+                self.refreshNow()
+            }
+        )
+    }
+
+    func loadCurveIntoSliders() {
+        fadeTimer?.invalidate()
+        // Editing a curve: stop any pending per-track correction so it doesn't land mid-edit.
+        adaptiveGeneration += 1
+        correction = AdaptiveReferences.zeros
+        adaptiveNote = "Editing \(editingCurve.title)"
+        eqModel.applyAutomatic(gains(for: editingCurve))
+    }
+
+    func saveSlidersToCurve() {
+        // Save the curve itself, without any per-track correction on top.
+        curves[editingCurve.rawValue] = zip(eqModel.bands, correction).map { $0 - $1 }
+        Self.saveJSON(curves, key: Keys.curves)
+        if activeCurve == editingCurve { status = "\(editingCurve.title) — saved" }
+    }
+
+    func resetCurves() {
+        curves = Dictionary(uniqueKeysWithValues: EQCurve.allCases.map { ($0.rawValue, $0.defaultGains) })
+        Self.saveJSON(curves, key: Keys.curves)
+    }
+
+    // MARK: - Persistence helpers
+
+    private static func loadJSON<T: Decodable>(_ type: T.Type, key: String) -> T? {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    private static func saveJSON<T: Encodable>(_ value: T, key: String) {
+        if let data = try? JSONEncoder().encode(value) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+

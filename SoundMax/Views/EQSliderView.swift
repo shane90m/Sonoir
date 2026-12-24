@@ -121,6 +121,7 @@ struct EQSliderView: View {
     }
 }
 
+#if DEBUG
 #Preview {
     HStack(spacing: 12) {
         EQSliderView(value: .constant(-6), label: "32")
@@ -131,3 +132,5 @@ struct EQSliderView: View {
     .padding()
     .background(Color.black.opacity(0.1))
 }
+#endif
+

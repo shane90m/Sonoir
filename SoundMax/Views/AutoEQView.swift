@@ -1,13 +1,18 @@
 import SwiftUI
 
+final class AutoEQViewUIState: ObservableObject {
+    @Published var searchText = ""
+    @Published var selectedHeadphone: AutoEQHeadphone? = nil
+}
+
 struct AutoEQView: View {
+    // Plain StateObject instead of @State: @State is a compiler macro in recent SDKs
+    // and the Command Line Tools can't expand it.
+    @StateObject private var ui = AutoEQViewUIState()
     @EnvironmentObject var eqModel: EQModel
     @StateObject private var autoEQManager = AutoEQManager.shared
     @Environment(\.dismiss) private var dismiss
 
-    @State private var searchText = ""
-    @State private var selectedHeadphone: AutoEQHeadphone?
-    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         VStack(spacing: 16) {
@@ -32,7 +37,6 @@ struct AutoEQView: View {
         .onAppear {
             // Delay focus to ensure view is ready
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                isSearchFocused = true
             }
         }
     }
@@ -62,10 +66,9 @@ struct AutoEQView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundColor(.secondary)
 
-            TextField("Search headphones...", text: $searchText)
+            TextField("Search headphones...", text: $ui.searchText)
                 .textFieldStyle(.roundedBorder)
-                .focused($isSearchFocused)
-                .onChange(of: searchText) { newValue in
+                .onChange(of: ui.searchText) { newValue in
                     // Clear any error when user starts typing
                     autoEQManager.errorMessage = nil
                     if newValue.isEmpty {
@@ -75,11 +78,10 @@ struct AutoEQView: View {
                     }
                 }
 
-            if !searchText.isEmpty {
+            if !ui.searchText.isEmpty {
                 Button {
-                    searchText = ""
+                    ui.searchText = ""
                     autoEQManager.searchResults = AutoEQManager.popularHeadphones
-                    isSearchFocused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundColor(.secondary)
@@ -115,7 +117,7 @@ struct AutoEQView: View {
                 .multilineTextAlignment(.center)
             Button("Back to List") {
                 autoEQManager.errorMessage = nil
-                selectedHeadphone = nil
+                ui.selectedHeadphone = nil
             }
             .buttonStyle(.bordered)
         }
@@ -125,7 +127,7 @@ struct AutoEQView: View {
     private var headphoneList: some View {
         ScrollView {
             LazyVStack(spacing: 2) {
-                let headphones = searchText.isEmpty ? AutoEQManager.popularHeadphones : autoEQManager.searchResults
+                let headphones = ui.searchText.isEmpty ? AutoEQManager.popularHeadphones : autoEQManager.searchResults
 
                 if headphones.isEmpty {
                     VStack(spacing: 8) {
@@ -153,7 +155,7 @@ struct AutoEQView: View {
 
     private func headphoneRow(_ headphone: AutoEQHeadphone) -> some View {
         Button {
-            selectedHeadphone = headphone
+            ui.selectedHeadphone = headphone
             applyAutoEQ(headphone)
         } label: {
             HStack {
@@ -177,14 +179,14 @@ struct AutoEQView: View {
 
                 Spacer()
 
-                if selectedHeadphone?.id == headphone.id {
+                if ui.selectedHeadphone?.id == headphone.id {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.green)
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(selectedHeadphone?.id == headphone.id ? Color.accentColor.opacity(0.1) : Color.clear)
+            .background(ui.selectedHeadphone?.id == headphone.id ? Color.accentColor.opacity(0.1) : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -200,8 +202,8 @@ struct AutoEQView: View {
 
             Spacer()
 
-            if selectedHeadphone != nil {
-                Text("Applied: \(selectedHeadphone!.name)")
+            if ui.selectedHeadphone != nil {
+                Text("Applied: \(ui.selectedHeadphone!.name)")
                     .font(.caption)
                     .foregroundColor(.green)
                     .help("Currently applied headphone correction")
@@ -222,13 +224,16 @@ struct AutoEQView: View {
                 eqModel.bands = bands
                 eqModel.clearPresetSelection()
             case .failure:
-                selectedHeadphone = nil
+                ui.selectedHeadphone = nil
             }
         }
     }
 }
 
+#if DEBUG
 #Preview {
     AutoEQView()
         .environmentObject(EQModel())
 }
+#endif
+

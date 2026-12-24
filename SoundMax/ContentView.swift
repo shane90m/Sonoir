@@ -1,18 +1,24 @@
 import SwiftUI
 import CoreAudio
 
+final class ContentViewUIState: ObservableObject {
+    @Published var selectedInputID: AudioDeviceID? = nil
+    @Published var selectedOutputID: AudioDeviceID? = nil
+    @Published var showingSavePreset = false
+    @Published var showingAutoEQ = false
+    @Published var showingHelp = false
+    @Published var newPresetName = ""
+}
+
 struct ContentView: View {
+    // Plain StateObject instead of @State: @State is a compiler macro in recent SDKs
+    // and the Command Line Tools can't expand it.
+    @StateObject private var ui = ContentViewUIState()
     @EnvironmentObject var audioEngine: AudioEngine
     @EnvironmentObject var eqModel: EQModel
     @StateObject private var deviceManager = AudioDeviceManager()
     @StateObject private var presetManager = PresetManager()
 
-    @State private var selectedInputID: AudioDeviceID?
-    @State private var selectedOutputID: AudioDeviceID?
-    @State private var showingSavePreset = false
-    @State private var showingAutoEQ = false
-    @State private var showingHelp = false
-    @State private var newPresetName = ""
     @StateObject private var launchAtLogin = LaunchAtLogin()
 
     var body: some View {
@@ -32,6 +38,8 @@ struct ContentView: View {
 
             presetControls
 
+            GenreAutoSection()
+
             Divider()
 
             deviceControls
@@ -43,9 +51,19 @@ struct ContentView: View {
         .padding()
         .frame(width: 440)
         .onAppear {
+            deviceManager.refreshDevices()
             setupDeviceChangeCallback()
             syncEQToEngine()
             autoSelectDevices()
+            ui.selectedOutputID = audioEngine.selectedOutputDeviceID
+        }
+        // Keep the pickers in step when the engine reconnects devices by itself.
+        .onReceive(audioEngine.$selectedOutputDeviceID) { id in
+            deviceManager.refreshDevices()
+            if ui.selectedOutputID != id { ui.selectedOutputID = id }
+        }
+        .onReceive(audioEngine.$selectedInputDeviceID) { id in
+            if ui.selectedInputID != id { ui.selectedInputID = id }
         }
         .onChange(of: eqModel.bands) { newValue in
             audioEngine.setAllGains(newValue)
@@ -57,7 +75,7 @@ struct ContentView: View {
         .onChange(of: eqModel.volume) { newValue in
             audioEngine.setVolume(newValue)
         }
-        .sheet(isPresented: $showingSavePreset) {
+        .sheet(isPresented: $ui.showingSavePreset) {
             savePresetSheet
         }
     }
@@ -83,13 +101,13 @@ struct ContentView: View {
             Spacer()
 
             Button {
-                showingHelp.toggle()
+                ui.showingHelp.toggle()
             } label: {
                 Image(systemName: "questionmark.circle")
                     .foregroundColor(.secondary)
             }
             .buttonStyle(.plain)
-            .popover(isPresented: $showingHelp) {
+            .popover(isPresented: $ui.showingHelp) {
                 helpView
             }
 
@@ -239,8 +257,8 @@ struct ContentView: View {
                 .help("Select a preset EQ curve")
 
                 Button {
-                    newPresetName = ""
-                    showingSavePreset = true
+                    ui.newPresetName = ""
+                    ui.showingSavePreset = true
                 } label: {
                     Image(systemName: "plus")
                 }
@@ -248,13 +266,13 @@ struct ContentView: View {
                 .help("Save current EQ as a custom preset")
 
                 Button {
-                    showingAutoEQ = true
+                    ui.showingAutoEQ = true
                 } label: {
                     Image(systemName: "headphones")
                 }
                 .buttonStyle(.borderless)
                 .help("Apply AutoEQ headphone correction")
-                .popover(isPresented: $showingAutoEQ) {
+                .popover(isPresented: $ui.showingAutoEQ) {
                     AutoEQView()
                         .environmentObject(eqModel)
                 }
@@ -291,7 +309,7 @@ struct ContentView: View {
                     .foregroundColor(.secondary)
                     .frame(width: 50, alignment: .leading)
 
-                Picker("", selection: $selectedInputID) {
+                Picker("", selection: $ui.selectedInputID) {
                     Text("Select...").tag(nil as AudioDeviceID?)
                     ForEach(deviceManager.inputDevices) { device in
                         Text(device.name).tag(device.id as AudioDeviceID?)
@@ -299,7 +317,7 @@ struct ContentView: View {
                 }
                 .labelsHidden()
                 .help("Select BlackHole 2ch to capture system audio")
-                .onChange(of: selectedInputID) { newDevice in
+                .onChange(of: ui.selectedInputID) { newDevice in
                     if let deviceID = newDevice {
                         audioEngine.setInputDevice(deviceID)
                     }
@@ -311,7 +329,7 @@ struct ContentView: View {
                     .foregroundColor(.secondary)
                     .frame(width: 50, alignment: .leading)
 
-                Picker("", selection: $selectedOutputID) {
+                Picker("", selection: $ui.selectedOutputID) {
                     Text("Select...").tag(nil as AudioDeviceID?)
                     ForEach(deviceManager.outputDevices) { device in
                         Text(device.name).tag(device.id as AudioDeviceID?)
@@ -319,7 +337,7 @@ struct ContentView: View {
                 }
                 .labelsHidden()
                 .help("Select your speakers or headphones")
-                .onChange(of: selectedOutputID) { newDevice in
+                .onChange(of: ui.selectedOutputID) { newDevice in
                     if let deviceID = newDevice {
                         audioEngine.setOutputDevice(deviceID)
                     }
@@ -442,23 +460,23 @@ struct ContentView: View {
             Text("Save Preset")
                 .font(.headline)
 
-            TextField("Preset Name", text: $newPresetName)
+            TextField("Preset Name", text: $ui.newPresetName)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 200)
 
             HStack {
                 Button("Cancel") {
-                    showingSavePreset = false
+                    ui.showingSavePreset = false
                 }
 
                 Button("Save") {
-                    if !newPresetName.isEmpty {
-                        presetManager.savePreset(name: newPresetName, values: eqModel.bands)
-                        showingSavePreset = false
+                    if !ui.newPresetName.isEmpty {
+                        presetManager.savePreset(name: ui.newPresetName, values: eqModel.bands)
+                        ui.showingSavePreset = false
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(newPresetName.isEmpty)
+                .disabled(ui.newPresetName.isEmpty)
             }
         }
         .padding()
@@ -472,14 +490,17 @@ struct ContentView: View {
 
     private func autoSelectDevices() {
         if let blackhole = deviceManager.findBlackHole() {
-            selectedInputID = blackhole.id
+            ui.selectedInputID = blackhole.id
             audioEngine.setInputDevice(blackhole.id)
         }
     }
 }
 
+#if DEBUG
 #Preview {
     ContentView()
         .environmentObject(AudioEngine())
         .environmentObject(EQModel())
 }
+#endif
+
