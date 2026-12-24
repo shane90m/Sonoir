@@ -16,7 +16,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel   # builds both chip types; less queueing than the arm64 runners
     steps:
       - uses: actions/checkout@v5
         with:
