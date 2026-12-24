@@ -18,18 +18,6 @@ class AudioEngine: ObservableObject {
     private let captureCapacity: UInt32 = 16384
 
     private var limiter: Limiter?
-    private static let preampKey = "headroom_preamp_db"
-
-    /// Optional fixed cut before the limiter, in dB (0, -3 or -6). 0 by default.
-    @Published var preampDB: Float = UserDefaults.standard.float(forKey: AudioEngine.preampKey) {
-        didSet {
-            UserDefaults.standard.set(preampDB, forKey: Self.preampKey)
-            limiter?.setPreamp(dB: preampDB)
-        }
-    }
-
-    /// How much the limiter has turned down since the last call, in dB.
-    func takeLimiterReductionDB() -> Float { limiter?.takeReductionDB() ?? 0 }
 
     @Published var isRunning = false
     @Published var selectedInputDeviceID: AudioDeviceID?
@@ -270,7 +258,7 @@ class AudioEngine: ObservableObject {
                                       mData: malloc(Int(captureCapacity) * 4))
             }
             captureList = list
-            limiter = Limiter(sampleRate: workingSampleRate, preampDB: preampDB)
+            limiter = Limiter(sampleRate: workingSampleRate)
 
             // Create input unit (captures from BlackHole)
             inputUnit = try createInputUnit(deviceID: inputDeviceID, format: &streamFormat)
@@ -564,7 +552,7 @@ class AudioEngine: ObservableObject {
             }
         }
 
-        // Preamp, software volume and safety limiter, last in the chain.
+        // Software volume and safety limiter, last in the chain.
         if let limiter {
             let bufferListPtr = UnsafeMutableAudioBufferListPointer(ioData)
             if bufferListPtr.count > 0, let left = bufferListPtr[0].mData?.assumingMemoryBound(to: Float.self) {
