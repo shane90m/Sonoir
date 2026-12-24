@@ -1,232 +1,88 @@
 # SoundMax+
 
-A free, open-source macOS system-wide 10-band parametric equalizer.
+A free equalizer for your Mac. It sits in the menu bar (the strip at the top of the screen) and changes how everything on your Mac sounds: Spotify, YouTube, films and more.
 
-SoundMax sits in your menu bar and applies real-time EQ processing to all system audio, letting you fine-tune your listening experience across any app.
+**You don't need Terminal or any technical knowledge.** Allow about 10 minutes.
 
-## Features
+## What you need
 
-- **10-Band Parametric EQ** - 32Hz, 64Hz, 125Hz, 250Hz, 500Hz, 1kHz, 2kHz, 4kHz, 8kHz, 16kHz
-- **±12dB Per Band** - Precise control with professional biquad filtering
-- **Built-in Presets** - Flat, Bass Boost, Treble Boost, Vocal, Rock, Electronic, Acoustic
-- **Custom Presets** - Save and load your own EQ configurations
-- **Per-Device Profiles** - Automatically save and restore EQ settings for each output device
-- **HDMI Volume Control** - Software volume slider for HDMI outputs (macOS disables hardware control)
-- **AutoEQ Integration** - One-click headphone correction for 150+ popular headphones (via [AutoEQ](https://github.com/jaakkopasanen/AutoEq))
-- **Menu Bar App** - Always accessible, no dock icon clutter
-- **Launch at Login** - Optional auto-start with your Mac
-- **Device Flexibility** - Works with various audio interfaces and sample rates
+- A Mac with macOS 13 (Ventura) or newer. To check, click the Apple menu (top left) and choose **About This Mac**.
+- Your Mac's login password.
+- Speakers or headphones.
 
-## Requirements
+## Install
 
-- macOS 13.0 (Ventura) or later
-- [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole) virtual audio driver
+### 1. Install BlackHole (free)
 
-## Installation
+BlackHole is a small add-on that passes your Mac's sound to SoundMax.
 
-### Step 1: Install BlackHole
+1. Go to [existential.audio/blackhole](https://existential.audio/blackhole/) and follow the page to get the **BlackHole 2ch** installer. It may email you the download link.
+2. Quit any apps that are playing sound.
+3. Double-click the downloaded file and click **Continue** until it finishes. Enter your password if asked.
+4. Restart your Mac.
 
-BlackHole is a free virtual audio driver that routes system audio through SoundMax.
+### 2. Download SoundMax
 
-```bash
-brew install blackhole-2ch
-```
+1. Go to the [SoundMax+ download page](https://github.com/shane90m/Soundmax-PLUS/releases/latest).
+2. Under **Assets**, click the file ending in **.dmg**. Ignore the "Source code" files.
+3. Open your **Downloads** folder and double-click the file.
+4. Drag **SoundMax** onto the **Applications** folder.
 
-Or download directly from [BlackHole Releases](https://github.com/ExistentialAudio/BlackHole/releases).
+### 3. Open it the first time
 
-### Step 2: Install SoundMax
+SoundMax is a free hobby app that hasn't been checked by Apple, so your Mac will block it once. Only carry on if you downloaded it from the page above.
 
-**Option A: Download Release (Recommended)**
+1. Open your **Applications** folder and double-click **SoundMax**.
+2. A warning appears. Click **Done** (not "Move to Bin").
+3. Click the Apple menu, then **System Settings**, then **Privacy & Security**.
+4. Scroll down to **Security** and click **Open Anyway** next to SoundMax. The button stays for about an hour; if it has gone, repeat step 1.
+5. Enter your password, then confirm that you want to open it.
+6. When asked to use the **microphone**, click **Allow**. This is how macOS describes reading sound from BlackHole.
 
-1. Download the latest DMG from [Releases](https://github.com/snap-sites/SoundMax/releases)
-2. Open the DMG and drag SoundMax to Applications
-3. If macOS blocks the app: Right-click → Open → Open
+On macOS 13 or 14 you can instead hold **Control**, click SoundMax, choose **Open**, then **Open** again.
 
-**Option B: Build from Source**
+### 4. Connect the sound
 
-```bash
-# Install Xcode Command Line Tools
-xcode-select --install
+1. Open **System Settings**, then **Sound**, then **Output**, and click **BlackHole 2ch**. Silence at this point is normal.
+2. Click the **sliders icon** in the menu bar to open SoundMax.
+3. Set **Input** to **BlackHole 2ch**.
+4. Set **Output** to your speakers or headphones.
+5. Play some music. If you hear nothing, click the **gear** and choose **Start processing**.
 
-# Install XcodeGen
-brew install xcodegen
+To have it ready every time you turn on your Mac, click the **gear** and choose **Launch at login**.
 
-# Clone and build
-git clone https://github.com/snap-sites/SoundMax.git
-cd SoundMax
-xcodegen generate
-xcodebuild -project SoundMax.xcodeproj -scheme SoundMax -configuration Release build
-```
+## Using it
 
-## Setup Guide
+- **Change the sound:** drag the points on the curve up or down.
+- **Turn the EQ on or off:** use the switch at the top right.
+- **Change the volume:** use the SoundMax volume slider. If it is greyed out, use your speakers' own volume or your Mac's volume keys.
 
-### Initial Configuration
+## Optional: automatic EQ for Spotify
 
-1. **Set BlackHole as System Output**
-   - Open **System Settings → Sound → Output**
-   - Select **BlackHole 2ch**
-   - This routes all system audio through BlackHole
+SoundMax works without this. Connecting Spotify lets it choose a sound for each song. You need Spotify Premium.
 
-2. **Launch SoundMax**
-   - Open from Applications or Spotlight
-   - Look for the slider icon (☰) in the menu bar
-   - Grant microphone access when prompted (required to capture audio from BlackHole)
+1. Go to the [Spotify developer dashboard](https://developer.spotify.com/dashboard), log in and click **Create app**.
+2. Type any name and description. In **Redirect URI**, paste `http://127.0.0.1:43821/callback` and click **Add**.
+3. Tick **Web API**, accept the terms and click **Save**.
+4. Copy the **Client ID** shown in the app's settings.
+5. In SoundMax, click the **gear**, choose **Accounts, curves and learning**, paste the Client ID and click **Connect Spotify**.
 
-3. **Configure Audio Routing**
-   - **Input**: Should auto-select "BlackHole 2ch"
-   - **Output**: Select your actual speakers or headphones (e.g., MacBook Speakers, AirPods, Scarlett 2i2)
+## If something goes wrong
 
-4. **Start Processing**
-   - Click the **Start** button
-   - Status indicator turns green when running
+| Problem | What to do |
+|---|---|
+| No sound | Check that **System Settings > Sound > Output** is **BlackHole 2ch**, then check **Output** inside SoundMax. Click the gear and choose **Stop processing**, then **Start processing**. |
+| Sound, but the EQ does nothing | Your Mac is sending sound straight to the speakers. Choose **BlackHole 2ch** as the Mac's output again. |
+| You clicked **Don't Allow** for the microphone | Go to **System Settings > Privacy & Security > Microphone** and switch **SoundMax** on. |
+| You want your normal sound back | Choose your speakers in **System Settings > Sound > Output**, then quit SoundMax from the gear menu. |
 
-### Audio Signal Flow
+**To remove SoundMax:** quit it, drag it from **Applications** to the Bin, and choose your speakers as the Mac's output. BlackHole has [its own removal steps](https://github.com/ExistentialAudio/BlackHole#uninstallation-instructions).
 
-```
-┌─────────────┐    ┌───────────┐    ┌──────────────┐    ┌─────────────┐
-│  Your Apps  │ →  │ BlackHole │ →  │   SoundMax   │ →  │  Speakers   │
-│ (Spotify,   │    │   (2ch)   │    │  (EQ + DSP)  │    │ (Real Audio │
-│  YouTube)   │    │           │    │              │    │   Output)   │
-└─────────────┘    └───────────┘    └──────────────┘    └─────────────┘
-```
+## For developers
 
-## Usage
+With Apple's Command Line Tools installed, download this repository and run `bash build-patched.sh`.
 
-### EQ Controls
-
-| Action | Effect |
-|--------|--------|
-| Drag slider **up** | Boost frequency (orange, up to +12dB) |
-| Drag slider **down** | Cut frequency (blue, down to -12dB) |
-| Center position | No change (0dB) |
-| Toggle switch | Enable/disable EQ processing |
-
-### Presets
-
-- **Select Preset**: Use the dropdown menu to choose built-in or custom presets
-- **Save Custom**: Click **+** to save current EQ settings
-- **Delete Custom**: Click trash icon (only available for custom presets)
-- **Reset**: Click Reset button to return all bands to 0dB
-
-### Launch at Login
-
-Check the "Launch at Login" box to have SoundMax start automatically when you log in. This setting is managed through macOS Login Items.
-
-### Per-Device Profiles
-
-SoundMax automatically remembers your EQ settings for each output device:
-
-1. **First time with a device**: Adjust your EQ settings and click "Save Profile"
-2. **Returning to a device**: Your saved EQ and volume settings are automatically restored
-3. **HDMI displays**: A software volume slider appears since macOS disables hardware volume control for HDMI
-
-This is perfect for users who switch between headphones, speakers, and HDMI displays with different audio characteristics.
-
-### AutoEQ Headphone Correction
-
-SoundMax integrates with the [AutoEQ](https://github.com/jaakkopasanen/AutoEq) project to provide scientifically-measured frequency response corrections for popular headphones.
-
-1. Click the **headphones icon** (🎧) next to the preset menu
-2. Search for your headphones or browse the list
-3. Click to apply the correction curve
-4. Your EQ is automatically adjusted to flatten your headphone's frequency response
-
-**Included headphones (150+):**
-- Over-ear: Sennheiser HD 560S/600/650/800, Beyerdynamic DT 770/880/990, Sony WH-1000XM4/XM5, Audio-Technica ATH-M50x, HiFiMAN Sundara/Ananda/Edition XS, Focal Utopia/Clear, AKG, Meze, Audeze
-- In-ear: Apple AirPods Pro/Pro 2, Sony WF-1000XM4/XM5, Samsung Galaxy Buds, Shure SE series, Moondrop (Aria/Chu/Kato/KXXS), Etymotic ER2/ER4, 7Hz, Tin HiFi, KZ, Truthear, FiiO
-- Gaming: HyperX Cloud II, SteelSeries Arctis, Razer BlackShark, Logitech G Pro
-- On-ear: Koss Porta Pro/KPH40, Grado SR series
-
-The correction curves are fetched from the AutoEQ database and converted to our 10-band format.
-
-## Troubleshooting
-
-### No Audio Output
-
-1. Verify BlackHole is set as system output in System Settings → Sound
-2. Check SoundMax shows "Running" status (green indicator)
-3. Ensure the correct output device is selected in SoundMax
-4. Try clicking Stop, then Start again
-
-### No Sound from Specific Apps
-
-Some apps have their own audio output settings. Check the app's preferences and ensure it's using "System Default" or "BlackHole 2ch" as output.
-
-### "Microphone Access" Prompt
-
-SoundMax requires microphone permission to capture audio from BlackHole. This is a macOS security requirement for any app that reads audio input.
-
-- Click **Allow** when prompted
-- If previously denied: System Settings → Privacy & Security → Microphone → Enable SoundMax
-
-### App Won't Open (Blocked by macOS)
-
-For unsigned builds, macOS Gatekeeper may block the app:
-
-1. Right-click the app → **Open** → **Open**
-2. Or: System Settings → Privacy & Security → Click **Open Anyway**
-
-### Audio Crackling or Dropouts
-
-- Close other audio-intensive applications
-- Try a different output device
-- Check Audio MIDI Setup to ensure sample rates match (44.1kHz or 48kHz)
-
-### Sample Rate Mismatch Errors
-
-SoundMax attempts to match sample rates automatically. If issues persist:
-
-1. Open **Audio MIDI Setup** (in /Applications/Utilities)
-2. Set both BlackHole and your output device to the same sample rate
-3. Restart SoundMax
-
-## Project Structure
-
-```
-SoundMax/
-├── SoundMax/
-│   ├── SoundMaxApp.swift           # App entry, menu bar setup
-│   ├── ContentView.swift           # Main UI
-│   ├── Audio/
-│   │   ├── AudioEngine.swift       # Core Audio routing (AUHAL)
-│   │   └── BiquadFilter.swift      # Parametric EQ DSP
-│   ├── Models/
-│   │   ├── EQModel.swift           # EQ state management
-│   │   ├── EQPreset.swift          # Preset definitions
-│   │   ├── AudioDeviceManager.swift # Device enumeration
-│   │   └── LaunchAtLogin.swift     # Login item management
-│   └── Views/
-│       └── EQSliderView.swift      # Custom EQ slider
-├── scripts/
-│   └── build-release.sh            # DMG build script
-├── project.yml                      # XcodeGen configuration
-└── README.md
-```
-
-## Technical Details
-
-- **Audio Framework**: Core Audio with AudioToolbox AUHAL units
-- **DSP**: Biquad filters implementing peaking EQ (from Audio EQ Cookbook)
-- **UI**: SwiftUI with MenuBarExtra
-- **Audio Format**: 32-bit float, non-interleaved stereo
-- **Latency**: Minimal (256-512 sample buffer)
-
-## Building a Release
-
-```bash
-./scripts/build-release.sh
-```
-
-This creates a DMG installer in the `build/` directory.
-
-For signed distribution:
-```bash
-# Sign the app
-codesign --deep --force --verify --verbose --sign "Developer ID Application: Your Name" build/DerivedData/Build/Products/Release/SoundMax.app
-
-# Notarize
-xcrun notarytool submit build/SoundMax-Installer.dmg --apple-id your@email.com --team-id TEAMID --password app-specific-password
-```
+SoundMax+ is based on [SoundMax by snap-sites](https://github.com/snap-sites/SoundMax).
 
 ## License
 
