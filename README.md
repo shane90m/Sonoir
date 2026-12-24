@@ -1,4 +1,4 @@
-# SoundMax
+# SoundMax+
 
 A free, open-source macOS system-wide 10-band parametric equalizer.
 
