@@ -1,0 +1,25 @@
+name: Prepare 16.4 beta
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  beta:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash Tests/run.sh
+      - run: bash Tests/audit.sh
+      - run: SOUNDMAX_SIGN_IDENTITY=- bash build-patched.sh
+      - run: bash scripts/package-beta.sh
+      - name: Create draft prerelease for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shasum -a 256 SoundMax-16.4-Beta.dmg > SHA256SUMS.txt
+          gh release create v16.4-beta SoundMax-16.4-Beta.dmg SHA256SUMS.txt --target "$GITHUB_SHA" --draft --prerelease --title "SoundMax+ 16.4 beta" --notes-file CHANGELOG-16.4.md

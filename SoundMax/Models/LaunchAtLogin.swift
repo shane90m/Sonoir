@@ -1,52 +1,46 @@
-import Foundation
+import AppKit
 import ServiceManagement
 
-class LaunchAtLogin: ObservableObject {
-    @Published var isEnabled: Bool {
-        didSet {
-            if isEnabled {
-                enable()
-            } else {
-                disable()
+// Read macOS status after each operation. A failed request never triggers its inverse.
+final class LaunchAtLogin: NSObject, ObservableObject {
+    @Published private(set) var registered=false
+    @Published private(set) var status=""
+    var isEnabled:Bool {
+        get {registered}
+        set {
+            guard newValue != registered else {return}
+            if newValue && !installed {
+                status="Move this app to Applications and open it there first."
+                return
+            }
+            do {
+                if newValue {try SMAppService.mainApp.register()}
+                else {try SMAppService.mainApp.unregister()}
+                refresh()
+            } catch {
+                refresh()
+                status="Login setting unchanged. "+error.localizedDescription
             }
         }
     }
-
-    init() {
-        isEnabled = SMAppService.mainApp.status == .enabled
+    private var installed:Bool {
+        let path=Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        return path.hasPrefix("/Applications/") || path.hasPrefix(NSHomeDirectory()+"/Applications/")
     }
-
-    private func enable() {
-        do {
-            try SMAppService.mainApp.register()
-        } catch {
-            print("Failed to enable launch at login: \(error)")
-            isEnabled = false
+    override init(){
+        super.init()
+        refresh()
+        NotificationCenter.default.addObserver(self,selector:#selector(refresh),name:NSApplication.didBecomeActiveNotification,object:nil)
+    }
+    @objc func refresh(){
+        let state=SMAppService.mainApp.status
+        registered=state == .enabled || state == .requiresApproval
+        switch state {
+        case .enabled: status="Enabled"
+        case .requiresApproval: status="Waiting for approval in Login Items"
+        case .notRegistered: status=installed ? "Off":"Install in Applications to launch at login"
+        default: status="Unavailable. Check Login Items."
         }
     }
-
-    private func disable() {
-        do {
-            try SMAppService.mainApp.unregister()
-        } catch {
-            print("Failed to disable launch at login: \(error)")
-            isEnabled = true
-        }
-    }
-
-    var status: String {
-        switch SMAppService.mainApp.status {
-        case .notRegistered:
-            return "Not registered"
-        case .enabled:
-            return "Enabled"
-        case .requiresApproval:
-            return "Requires approval in System Settings"
-        case .notFound:
-            return "Not found"
-        @unknown default:
-            return "Unknown"
-        }
-    }
+    func settings(){SMAppService.openSystemSettingsLoginItems()}
 }
-

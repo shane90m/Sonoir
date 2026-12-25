@@ -64,7 +64,7 @@ struct NowPlayingView: View {
 
     private var subtitle: String {
         guard let track = router.track else { return "System audio" }
-        let parts = [track.artist, router.activity == .identifying ? "" : (router.activeCurve?.title ?? "")]
+        let parts = [track.artist, router.isMusic ? "Apple Music" : "Spotify", router.activity == .identifying ? "" : (router.activeCurve?.title ?? "")]
         let text = parts.filter { !$0.isEmpty }.joined(separator: " · ")
         return text.isEmpty ? "System audio" : text
     }
@@ -81,7 +81,7 @@ struct NowPlayingView: View {
             Image(systemName: "music.note")
                 .font(.system(size: 18))
                 .foregroundColor(.secondary)
-            if let image = loader.image {
+            if let image = router.isMusic ? router.musicCover : loader.image {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFill()
@@ -92,11 +92,17 @@ struct NowPlayingView: View {
         .frame(width: 49, height: 49)
         .clipShape(RoundedRectangle(cornerRadius: 9))
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: loader.image.map(ObjectIdentifier.init))
-        .onAppear { loader.load(router.track?.artworkURL) }
-        .onChange(of: router.track?.artworkURL) { loader.load($0) }
+        .onAppear { loadCover() }
+        .onChange(of: router.track?.artworkURL) { _ in loadCover() }
+        .onChange(of: router.track?.alternateURL) { _ in if loader.image == nil { loadCover() } }
         .accessibilityHidden(true)
     }
-
+    private func loadCover() {
+        let id = router.track?.id
+        loader.load(router.track?.artworkURL, alternate:router.track?.alternateURL) { result in
+            if id == router.track?.id { router.coverStatus = result }
+        }
+    }
     private func currentStatus(_ palette: FlowPalette) -> Status {
         let quiet = Color.secondary
         if let error = audioEngine.errorMessage {
@@ -105,12 +111,18 @@ struct NowPlayingView: View {
         }
         if !audioEngine.isRunning { return Status(text: "Processing stopped", color: quiet) }
         if !eqModel.isEnabled { return Status(text: "EQ off", color: quiet) }
+        if audioEngine.waitingForAudio { return Status(text:"Waiting for audio",color:quiet) }
         if !router.enabled { return Status(text: "Manual EQ", color: quiet) }
         if router.adjustmentCleared {
             return Status(text: "Adjustment cleared", color: quiet, symbol: "arrow.uturn.backward")
         }
         if router.temporarilyAdjusted && router.activity != .identifying {
             return Status(text: "Temporarily adjusted", color: quiet, symbol: "slider.vertical.3")
+        }
+        if router.independent {
+            if router.track == nil {return Status(text:"System audio",color:quiet)}
+            if !router.adaptiveEnabled {return Status(text:"Learning off",color:quiet)}
+            if router.activity == .fineTuning {return Status(text:"Recording analysed",color:palette.success)}
         }
         switch router.activity {
         case .identifying:
@@ -128,7 +140,7 @@ struct NowPlayingView: View {
         case .systemAudio:
             return Status(text: "Adapting system audio", color: palette.accent)
         case .none:
-            return Status(text: "Waiting for Spotify", color: quiet)
+            return Status(text: "Waiting for playback", color: quiet)
         }
     }
 }

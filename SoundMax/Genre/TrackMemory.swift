@@ -7,7 +7,7 @@ final class TrackMemory {
     /// What a track sounds like before EQ: level per band relative to the mids.
     struct Fingerprint: Codable {
         var levels: [Float]
-        var frames: Int          // how much non-silent audio went into it
+        var frames: Int          // v14 uses six ticks per non-silent second
         var plays: Int = 1
 
         /// About 75 s of audio: enough that an intro doesn't stand for the whole song.
@@ -31,6 +31,7 @@ final class TrackMemory {
     // New fields must be Optional: a missing non-optional key would make the whole file unreadable.
     struct Entry: Codable {
         var fingerprint: Fingerprint?
+        var fetched: [String:Date]?
         var tags: [String: [String]] = [:]          // source ("lb", "discogs", "mb") -> genre tags
         var corrections: [String: [Float]] = [:]    // curve key -> finished adaptive correction
         var learned = false                         // already counted in the learned references
@@ -45,23 +46,36 @@ final class TrackMemory {
     private let queue = DispatchQueue(label: "soundmax.trackmemory", qos: .utility)
     private var pendingSave: DispatchWorkItem?
 
-    init() {
+    private var writable = true
+    private var dirty = false
+
+    init(folderOverride: URL? = nil, legacy: Bool = false) {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let folder = base.appendingPathComponent("SoundMax", isDirectory: true)
+        #if PUBLIC_RELEASE
+        let folder = folderOverride ?? base.appendingPathComponent("SoundMax Beta",isDirectory:true)
+        #else
+        let folder = folderOverride ?? base.appendingPathComponent("SoundMax", isDirectory: true)
+        #endif
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        url = folder.appendingPathComponent("track-memory.json")
-        guard let data = try? Data(contentsOf: url) else { return }
-        // Keep one copy of the file as it was before v11 touched it.
-        let backup = folder.appendingPathComponent("track-memory.before-v11.json")
+        url = folder.appendingPathComponent(legacy ? "track-memory.json" : "track-memory-v14.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard let data = try? Data(contentsOf: url) else { writable = false; return }
+        if legacy {
+            writable = false
+            entries = (try? JSONDecoder().decode([String:Entry].self,from:data)) ?? [:]
+            return
+        }
+        let backup = folder.appendingPathComponent("track-memory-v14.backup.json")
         if !FileManager.default.fileExists(atPath: backup.path) {
-            try? data.write(to: backup)
+            do { try data.write(to: backup, options: .withoutOverwriting) }
+            catch { writable = false }
         }
         if let loaded = try? JSONDecoder().decode([String: Entry].self, from: data) {
             entries = loaded
         } else {
             // Unreadable: set it aside rather than overwrite it.
-            try? data.write(to: folder.appendingPathComponent("track-memory.unreadable.json"))
+            writable = false // Do not replace an unreadable library with an empty one.
         }
     }
 
@@ -72,13 +86,17 @@ final class TrackMemory {
 
     func tags(trackID: String, source: String) -> [String]? {
         lock.lock(); defer { lock.unlock() }
-        guard let tags = entries[trackID]?.tags[source], !tags.isEmpty else { return nil }
+        guard let date = entries[trackID]?.fetched?[source], Date().timeIntervalSince(date) < 90*86400, let tags = entries[trackID]?.tags[source], !tags.isEmpty else { return nil }
         return tags
     }
 
     func setTags(_ tags: [String], trackID: String, source: String) {
         guard !tags.isEmpty else { return }
-        mutate(trackID) { $0.tags[source] = tags }
+        mutate(trackID) {
+            $0.tags[source] = tags
+            if $0.fetched == nil { $0.fetched = [:] }
+            $0.fetched?[source] = Date()
+        }
     }
 
     func correction(trackID: String, key: String) -> [Float]? {
@@ -136,6 +154,7 @@ final class TrackMemory {
     /// Writes at most every couple of seconds, off the main thread.
     private func scheduleSave() {
         lock.lock()
+        dirty = true
         pendingSave?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.writeToDisk() }
         pendingSave = work
@@ -143,8 +162,17 @@ final class TrackMemory {
         queue.asyncAfter(deadline: .now() + 2, execute: work)
     }
 
+    func flush() {
+        lock.lock()
+        pendingSave?.cancel()
+        lock.unlock()
+        queue.sync { writeToDisk() }
+    }
+
     private func writeToDisk() {
         lock.lock()
+        guard writable, dirty else { lock.unlock(); return }
+        dirty = false
         if entries.count > Self.maxEntries {
             // Keep the most recently played tracks.
             let keep = entries.sorted { $0.value.lastSeen > $1.value.lastSeen }.prefix(Self.maxEntries)
@@ -152,8 +180,10 @@ final class TrackMemory {
         }
         let snapshot = entries
         lock.unlock()
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: url, options: .atomic)
+        do { try JSONEncoder().encode(snapshot).write(to: url, options: .atomic) }
+        catch {
+            lock.lock(); dirty = true; lock.unlock()
+            NSLog("SoundMax: could not save track memory")
         }
     }
 }

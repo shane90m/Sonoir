@@ -42,53 +42,8 @@ enum PlaylistRule {
     static let byGenre = "genre"     // look up each track's genre tags
     static let ignore = "ignore"     // use your normal (device profile) curve
 
-    /// Your playlists, as you named them. Anything not listed falls back to per-track genre.
-    static let defaults: [(name: String, rule: String)] = [
-        ("House vibe", byGenre),
-        ("Rap UK", EQCurve.ukRap.rawValue),
-        ("Deep & Dark", byGenre),
-        ("Mellow House", byGenre),
-        ("Drake & Drive", byGenre),
-        ("Feed your soul", byGenre),
-        ("Moody House", byGenre),
-        ("DEEP HOUSE OLD", byGenre),
-        ("The Calm", EQCurve.mellow.rawValue),
-        ("Heavy Metal", EQCurve.metal.rawValue),
-        ("Grime Old", EQCurve.ukRap.rawValue),
-        ("Running", byGenre),
-        ("Juls x Shane Afterhours", byGenre),
-        ("Close Quarters", byGenre),
-        ("Dubstep", EQCurve.bassMusic.rawValue),
-        ("Drum & Bass", EQCurve.bassMusic.rawValue),
-        ("Nafe Bangers", EQCurve.ukRap.rawValue),
-        ("Trap", EQCurve.hipHop.rawValue),
-        ("My Shazam Tracks", byGenre),
-        ("R&B", byGenre),
-        ("You", byGenre)
-    ]
-
-    /// Curve to use when "By track genre" finds nothing. Missing = normal curve.
-    static let defaultFallbacks: [String: String] = [
-        "house vibe": EQCurve.house.rawValue,
-        "deep & dark": EQCurve.darkRnB.rawValue,
-        "mellow house": EQCurve.deepHouse.rawValue,
-        "drake & drive": EQCurve.hipHop.rawValue,
-        "feed your soul": EQCurve.deepHouse.rawValue,
-        "moody house": EQCurve.deepHouse.rawValue,
-        "deep house old": EQCurve.deepHouse.rawValue,
-        "the calm": EQCurve.mellow.rawValue,
-        "running": EQCurve.bassMusic.rawValue,
-        "juls x shane afterhours": EQCurve.indie.rawValue,
-        "close quarters": EQCurve.darkRnB.rawValue,
-        "r&b": EQCurve.darkRnB.rawValue,
-        "rap uk": EQCurve.ukRap.rawValue,
-        "grime old": EQCurve.ukRap.rawValue,
-        "nafe bangers": EQCurve.ukRap.rawValue,
-        "heavy metal": EQCurve.metal.rawValue,
-        "dubstep": EQCurve.bassMusic.rawValue,
-        "drum & bass": EQCurve.bassMusic.rawValue,
-        "trap": EQCurve.hipHop.rawValue
-    ]
+    static let defaults: [(name:String, rule:String)] = []
+    static let defaultFallbacks:[String:String] = [:]
 }
 
 /// Maps genre tags (most popular first) to a curve.
@@ -164,10 +119,14 @@ enum ListenBrainz {
 
     static func genreTags(artist: String, title: String, token: String) async -> [String] {
         let cleanTitle = clean(title)
-        let key = artist.lowercased() + "|" + cleanTitle.lowercased()
+        let key = artist.lowercased() + "|" + title.lowercased()
         if let cached = cachedTags(key) { return cached }
 
-        guard let mbid = await lookupRecording(artist: artist, title: cleanTitle, token: token) else { return [] }
+        var recording = await lookupRecording(artist:artist,title:title,token:token)
+        if recording == nil && title != cleanTitle && !title.lowercased().contains("mix") {
+            recording = await lookupRecording(artist:artist,title:cleanTitle,token:token)
+        }
+        guard let mbid = recording else { return [] }
         let tags = await recordingTags(mbid: mbid, token: token)
         storeTags(tags, key: key)
         return tags
@@ -191,7 +150,7 @@ enum ListenBrainz {
         guard let result = try? await URLSession.shared.data(for: request) else { return nil }
         let status = (result.1 as? HTTPURLResponse)?.statusCode ?? 0
         if status != 200 {
-            NSLog("SoundMax: ListenBrainz HTTP %ld for %@", status, url.absoluteString)
+            NSLog("SoundMax: ListenBrainz HTTP %ld", status)
             return nil
         }
         return result.0

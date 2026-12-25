@@ -3,7 +3,7 @@ import Accelerate
 
 /// Measures the average energy of the incoming (pre-EQ) audio in the same 10 octave bands as the EQ.
 ///
-/// The audio thread only copies samples into a ring buffer (`push`). All FFT work happens on a
+/// The audio thread only copies samples into a ring buffer (SMOutput). All FFT work happens on a
 /// background queue, so playback is never affected.
 final class SpectrumAnalyzer {
     static let bandCenters: [Double] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
@@ -16,29 +16,34 @@ final class SpectrumAnalyzer {
 
     // Ring buffer written by the audio thread (single writer) and read by `queue` (single reader).
     private let capacity = 1 << 16          // ~1.4 s at 48 kHz
-    private let mask: Int
-    private let ring: UnsafeMutablePointer<Float>
-    private let writeCount: UnsafeMutablePointer<Int>
-    private let activeFlag: UnsafeMutablePointer<Bool>
+    let render = SMCreate()!
+    private var scratch = [Float](repeating: 0, count: 65536)
 
     // Everything below is only touched on `queue`.
     private let queue = DispatchQueue(label: "SoundMax.SpectrumAnalyzer", qos: .utility)
     private var timer: DispatchSourceTimer?
-    private var readCount = 0
+    private var scratchR = [Float](repeating:0,count:65536)
+    private var pendingR = [Float]()
     private var pending: [Float] = []
     private var bandPower = [Double](repeating: 0, count: 10)
     private var frames = 0
+    private var level = TrackLevel()
+    private var recording:RecordingMeter?
+    private var bins64=[Int]()
+    func captureRecording(_ enable:Bool) {
+        queue.sync {
+            resetLocked()
+            recording=enable ? RecordingMeter(sampleRate) : nil
+        }
+    }
+    func recordingSnapshot()->RecordingProfile? {
+        queue.sync { drain(); return recording?.snapshot() }
+    }
+    var trackCut:Float { queue.sync { level.reduction } }
     private var sampleRate: Double = 48_000
     private var bandBins: [Range<Int>] = []
 
     init() {
-        mask = capacity - 1
-        ring = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
-        ring.initialize(repeating: 0, count: capacity)
-        writeCount = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-        writeCount.initialize(to: 0)
-        activeFlag = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
-        activeFlag.initialize(to: false)
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))!
         window = [Float](repeating: 0, count: fftSize)
         vDSP_hann_window(&window, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
@@ -54,21 +59,19 @@ final class SpectrumAnalyzer {
     deinit {
         timer?.cancel()
         vDSP_destroy_fftsetup(fftSetup)
-        ring.deallocate()
-        writeCount.deallocate()
-        activeFlag.deallocate()
+        SMFree(render)
     }
 
     // MARK: - Control (any thread)
 
     /// When false, the audio thread skips copying entirely.
     var isActive: Bool {
-        get { activeFlag.pointee }
-        set { activeFlag.pointee = newValue }
+        get { SMAnalysisEnabled(render) }
+        set { SMEnableAnalysis(render, newValue) }
     }
 
     func setSampleRate(_ rate: Double) {
-        queue.async {
+        queue.sync {
             guard rate > 0, rate != self.sampleRate else { return }
             self.sampleRate = rate
             self.computeBandBins()
@@ -84,79 +87,64 @@ final class SpectrumAnalyzer {
     /// Average level per band in dB (relative units), plus how many non-silent FFT frames went in.
     func snapshot() -> (levels: [Float], frames: Int) {
         queue.sync {
+            drain()
             let levels = bandPower.map { power -> Float in
                 let avg = frames > 0 ? power / Double(frames) : 0
                 return Float(10 * log10(avg + 1e-20))
             }
-            return (levels, frames)
+            return (levels, Int(Double(frames) * Double(fftSize) * 6 / sampleRate))
         }
     }
-
-    // MARK: - Audio thread
-
-    /// Called from the render callback with the left/right channel before EQ. Copies only.
-    func push(left: UnsafePointer<Float>, right: UnsafePointer<Float>?, count: Int) {
-        guard activeFlag.pointee else { return }
-        var w = writeCount.pointee
-        if let right {
-            for i in 0..<count {
-                ring[w & mask] = 0.5 * (left[i] + right[i])
-                w &+= 1
-            }
-        } else {
-            for i in 0..<count {
-                ring[w & mask] = left[i]
-                w &+= 1
-            }
-        }
-        writeCount.pointee = w
-    }
-
-    // MARK: - Background analysis (on `queue`)
 
     private func resetLocked() {
-        readCount = writeCount.pointee
+        _ = SMRead(render, nil, nil, Int32(capacity))
+        pendingR.removeAll(keepingCapacity:true)
         pending.removeAll(keepingCapacity: true)
         bandPower = [Double](repeating: 0, count: 10)
         frames = 0
+        level = TrackLevel()
+        if recording != nil { recording=RecordingMeter(sampleRate) }
     }
 
     private func computeBandBins() {
         let binWidth = sampleRate / Double(fftSize)
         let half = fftSize / 2
+        bins64=(0..<half).map { k in
+            let f=Double(k)*binWidth
+            return f>=20 && f<20480 ? min(63,Int(log2(f/20)*6.4)) : -1
+        }
         bandBins = Self.bandCenters.map { center in
             let low = max(1, Int((center / 2.0.squareRoot()) / binWidth))
             let high = min(half - 1, Int((center * 2.0.squareRoot()) / binWidth))
-            return low..<max(low + 1, high + 1)
+            return low < half ? low..<max(low + 1, high + 1) : 0..<0
         }
     }
 
     private func drain() {
-        let w = writeCount.pointee
-        var available = w - readCount
-        if available <= 0 { return }
-        if available > capacity {           // fell behind: skip to the newest audio
-            readCount = w - capacity
-            available = capacity
-        }
-        pending.reserveCapacity(pending.count + available)
-        for i in 0..<available {
-            pending.append(ring[(readCount + i) & mask])
-        }
-        readCount = w
+        let n = Int(SMRead(render, &scratch, &scratchR, Int32(capacity)))
+        guard n > 0 else { return }
+        pendingR.append(contentsOf:scratchR.prefix(n))
+        pending.append(contentsOf: scratch.prefix(n))
 
         while pending.count >= fftSize {
-            analyzeFrame(Array(pending[0..<fftSize]))
+            let left = Array(pending.prefix(fftSize)), right = Array(pendingR.prefix(fftSize))
+            var l:Float = 0, r:Float = 0
+            vDSP_measqv(left,1,&l,vDSP_Length(fftSize))
+            vDSP_measqv(right,1,&r,vDSP_Length(fftSize))
+            recording?.feed(left,right)
+            if (l+r)*0.5 >= 1e-5 {
+                level.add(Double(l+r)*0.5,seconds:Double(fftSize)/sampleRate)
+                analyzeFrame(left)
+                analyzeFrame(right)
+                recording?.endFrame(fftSize)
+                frames += 1
+            }
+            pendingR.removeFirst(fftSize)
             pending.removeFirst(fftSize)
         }
     }
 
     private func analyzeFrame(_ samples: [Float]) {
-        // Skip silence (below about -50 dBFS RMS) so gaps don't skew the average.
-        var meanSquare: Float = 0
-        vDSP_measqv(samples, 1, &meanSquare, vDSP_Length(fftSize))
-        if meanSquare < 1e-5 { return }
-
         var windowed = [Float](repeating: 0, count: fftSize)
         vDSP_vmul(samples, 1, window, 1, &windowed, 1, vDSP_Length(fftSize))
 
@@ -180,12 +168,12 @@ final class SpectrumAnalyzer {
             }
         }
 
+        recording?.spectrum(magnitudes,map:bins64)
         for (band, bins) in bandBins.enumerated() {
             var sum: Double = 0
             for k in bins { sum += Double(magnitudes[k]) }
-            bandPower[band] += sum
+            bandPower[band] += sum * 0.5
         }
-        frames += 1
     }
 }
 

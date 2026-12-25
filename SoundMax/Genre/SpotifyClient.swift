@@ -44,15 +44,23 @@ final class SpotifyClient {
 
     var hasRefreshToken: Bool { Keychain.read(refreshTokenKey) != nil }
 
-    func disconnect() {
-        Keychain.delete(refreshTokenKey)
+    private var sessionID = UUID()
+    private var refreshTask: Task<String, Error>?
+    private var retryAt = Date.distantPast
+
+    @discardableResult func disconnect() -> Bool {
+        guard Keychain.delete(refreshTokenKey) else { return false }
+        sessionID = UUID()
+        refreshTask?.cancel()
+        refreshTask = nil
         accessToken = nil
         accessTokenExpiry = .distantPast
+        return true
     }
 
     // MARK: - Sign-in (Authorization Code with PKCE)
 
-    func connect() async throws {
+    @MainActor func connect() async throws {
         let clientID = self.clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clientID.isEmpty else { throw SpotifyError.noClientID }
 
@@ -86,7 +94,7 @@ final class SpotifyClient {
     }
 
     /// Runs a one-shot web server on 127.0.0.1 to catch Spotify's redirect after you approve access.
-    private func waitForCallback(expectedState: String, onReady: @escaping () -> Void) async throws -> String {
+    @MainActor private func waitForCallback(expectedState: String, onReady: @escaping () -> Void) async throws -> String {
         listener?.cancel()
 
         let params = NWParameters.tcp
@@ -103,18 +111,28 @@ final class SpotifyClient {
             let finish: (Result<String, Error>) -> Void = { result in
                 if finished { return }
                 finished = true
+                listener.newConnectionHandler = nil
+                listener.stateUpdateHandler = nil
                 listener.cancel()
                 continuation.resume(with: result)
             }
 
             listener.newConnectionHandler = { connection in
                 connection.start(queue: .main)
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
-                    let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                var bytes = Data()
+                func receiveLine() {
+                    connection.receive(minimumIncompleteLength:1, maximumLength:16_384 - bytes.count) { data, _, done, error in
+                    guard !finished, let data, error == nil else { connection.cancel(); return }
+                    bytes.append(data)
+                    guard bytes.range(of: Data("\r\n".utf8)) != nil else {
+                        if done || bytes.count >= 16_384 { connection.cancel() } else { receiveLine() }
+                        return
+                    }
+                    let request = String(decoding:bytes, as:UTF8.self)
                     let firstLine = request.components(separatedBy: "\r\n").first ?? ""
                     let parts = firstLine.split(separator: " ")
                     let path = parts.count >= 2 ? String(parts[1]) : ""
-                    let isCallback = path.hasPrefix("/callback")
+                    let isCallback = parts.first == "GET" && path.split(separator:"?").first == "/callback"
 
                     var code: String?
                     var state: String?
@@ -127,14 +145,14 @@ final class SpotifyClient {
                     let ok = code != nil && state == expectedState
 
                     let body = ok
-                        ? "<html><body style='font-family:-apple-system;padding:40px'><h2>SoundMax is connected to Spotify.</h2><p>You can close this tab.</p></body></html>"
+                        ? "<html><body><h2>Authorisation received.</h2><p>Check SoundMax for connection status.</p></body></html>"
                         : "<html><body style='font-family:-apple-system;padding:40px'><h2>Spotify sign-in didn't complete.</h2><p>Go back to SoundMax and try again.</p></body></html>"
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n" + body
                     connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
                         connection.cancel()
                     })
 
-                    if isCallback {
+                    if isCallback && state == expectedState {
                         if ok, let code {
                             finish(.success(code))
                         } else {
@@ -142,6 +160,9 @@ final class SpotifyClient {
                         }
                     }
                 }
+                }
+                receiveLine()
+                DispatchQueue.main.asyncAfter(deadline:.now()+10) { connection.cancel() }
             }
 
             listener.stateUpdateHandler = { state in
@@ -163,7 +184,8 @@ final class SpotifyClient {
         }
     }
 
-    private func requestToken(form: [String: String]) async throws {
+    @MainActor private func requestToken(form: [String: String]) async throws {
+        let session = sessionID
         var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -181,15 +203,25 @@ final class SpotifyClient {
             let refresh_token: String?
         }
         let token = try JSONDecoder().decode(TokenResponse.self, from: data)
-        accessToken = token.access_token
-        accessTokenExpiry = Date().addingTimeInterval(TimeInterval(max(60, token.expires_in - 60)))
-        if let refresh = token.refresh_token {
-            Keychain.save(refreshTokenKey, refresh)
+        guard session == sessionID, !Task.isCancelled else { throw SpotifyError.notConnected }
+        if let refresh = token.refresh_token, !Keychain.save(refreshTokenKey, refresh) {
+            throw SpotifyError.authFailed("Could not save the refresh token in Keychain.")
         }
+        accessToken = token.access_token
+        accessTokenExpiry = Date().addingTimeInterval(TimeInterval(max(1, token.expires_in - 60)))
     }
 
-    private func validAccessToken() async throws -> String {
+    @MainActor private func validAccessToken() async throws -> String {
         if let token = accessToken, Date() < accessTokenExpiry { return token }
+        if let task = refreshTask { return try await task.value }
+        let session = sessionID
+        let task = Task { @MainActor in try await self.refresh() }
+        refreshTask = task
+        defer { if sessionID == session { refreshTask = nil } }
+        return try await task.value
+    }
+
+    @MainActor private func refresh() async throws -> String {
         guard let refresh = Keychain.read(refreshTokenKey) else { throw SpotifyError.notConnected }
         let clientID = self.clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clientID.isEmpty else { throw SpotifyError.noClientID }
@@ -205,15 +237,26 @@ final class SpotifyClient {
     // MARK: - API
 
     /// Returns nil for HTTP 204 (nothing playing).
-    private func get(_ pathAndQuery: String) async throws -> Data? {
+    @MainActor private func get(_ pathAndQuery: String, retry: Bool = true) async throws -> Data? {
+        let session = sessionID
+        guard Date() >= retryAt else { throw SpotifyError.http(429,"Waiting before retry") }
         let token = try await validAccessToken()
+        guard session == sessionID else { throw SpotifyError.notConnected }
         guard let url = URL(string: "https://api.spotify.com/v1" + pathAndQuery) else { return nil }
         var request = URLRequest(url: url)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard session == sessionID else { throw SpotifyError.notConnected }
         if status == 204 { return nil }
-        if status == 401 { accessToken = nil }
+        if status == 429 {
+            let wait = (response as? HTTPURLResponse)?.value(forHTTPHeaderField:"Retry-After")
+            retryAt = Date().addingTimeInterval(max(1,Double(wait ?? "") ?? 30))
+        }
+        if status == 401 && retry {
+            if accessToken == token { accessToken = nil }
+            return try await get(pathAndQuery, retry:false)
+        }
         guard (200..<300).contains(status) else {
             throw SpotifyError.http(status, String(data: data, encoding: .utf8) ?? "")
         }
@@ -322,7 +365,11 @@ final class SpotifyClient {
 
 /// Stores the Spotify refresh token in your login keychain.
 enum Keychain {
+    #if PUBLIC_RELEASE
+    private static let service="SoundMax Beta"
+    #else
     private static let service = "SoundMax"
+    #endif
 
     private static func baseQuery(_ key: String) -> [String: Any] {
         [
@@ -332,12 +379,13 @@ enum Keychain {
         ]
     }
 
-    static func save(_ key: String, _ value: String) {
+    @discardableResult static func save(_ key: String, _ value: String) -> Bool {
         let query = baseQuery(key)
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = Data(value.utf8)
-        SecItemAdd(add as CFDictionary, nil)
+        let fields = [kSecValueData as String: Data(value.utf8)]
+        let result = SecItemUpdate(query as CFDictionary, fields as CFDictionary)
+        if result == errSecSuccess { return true }
+        guard result == errSecItemNotFound else { return false }
+        return SecItemAdd(query.merging(fields) { _, new in new } as CFDictionary, nil) == errSecSuccess
     }
 
     static func read(_ key: String) -> String? {
@@ -350,8 +398,9 @@ enum Keychain {
         return String(data: data, encoding: .utf8)
     }
 
-    static func delete(_ key: String) {
-        SecItemDelete(baseQuery(key) as CFDictionary)
+    @discardableResult static func delete(_ key: String) -> Bool {
+        let result = SecItemDelete(baseQuery(key) as CFDictionary)
+        return result == errSecSuccess || result == errSecItemNotFound
     }
 }
 

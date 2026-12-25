@@ -89,29 +89,19 @@ struct DeviceInfo {
     let hasVolumeControl: Bool
     let isHDMI: Bool
 
-    static func getDeviceUID(_ deviceID: AudioDeviceID) -> String? {
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceUID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        var uid: CFString?
-        var size = UInt32(MemoryLayout<CFString?>.size)
-
-        let status = AudioObjectGetPropertyData(
-            deviceID,
-            &propertyAddress,
-            0,
-            nil,
-            &size,
-            &uid
-        )
-
-        guard status == noErr, let deviceUID = uid else { return nil }
-        return deviceUID as String
+    static func getDeviceUID(_ id: AudioDeviceID) -> String? {
+        stringProperty(id, kAudioDevicePropertyDeviceUID)
     }
 
+    static func stringProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var result: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: result))
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &result) == noErr,
+              let result else { return nil }
+        return result.takeRetainedValue() as String
+    }
     static func hasHardwareVolumeControl(_ deviceID: AudioDeviceID) -> Bool {
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyVolumeScalar,

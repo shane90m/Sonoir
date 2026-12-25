@@ -68,27 +68,8 @@ class AudioDeviceManager: ObservableObject {
         }
     }
 
-    private func getDeviceName(_ deviceID: AudioDeviceID) -> String? {
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceNameCFString,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        var name: CFString?
-        var dataSize = UInt32(MemoryLayout<CFString?>.size)
-
-        let status = AudioObjectGetPropertyData(
-            deviceID,
-            &propertyAddress,
-            0,
-            nil,
-            &dataSize,
-            &name
-        )
-
-        guard status == noErr, let deviceName = name else { return nil }
-        return deviceName as String
+    private func getDeviceName(_ id: AudioDeviceID) -> String? {
+        DeviceInfo.stringProperty(id, kAudioDevicePropertyDeviceNameCFString)
     }
 
     private func hasStreams(_ deviceID: AudioDeviceID, isInput: Bool) -> Bool {
