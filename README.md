@@ -2,16 +2,25 @@
 
 SoundMax is a menu bar equaliser for system audio. The 16.4 beta adds automatic EQ that learns from each recognised Apple Music recording on your Mac. No developer accounts or API keys are needed.
 
-## Try the beta
+## Try the beta on macOS 14.4 or later
+
+**No extra audio driver is needed.** On a fresh install, SoundMax uses native system audio capture. Leave your usual speakers or headphones selected in Mac Sound settings.
 
 Look for **SoundMax-16.4-Beta.dmg** in [Releases](https://github.com/shane90m/Soundmax-PLUS/releases). If there is no beta asset yet, use the build instructions below. GitHub's automatic source archives are for developers.
 
 1. Drag SoundMax Beta to Applications and eject the disk image. Quit any other copy first.
 2. Pause playback, check the hardware volume and open the app. This beta is ad hoc signed and unnotarised. See the [setup guide](scripts/BetaGuide.txt) for macOS approval and troubleshooting.
-3. Choose Start processing and allow system audio capture. Native capture requires macOS 14.4 or later. On macOS 13–14.3, install [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole) and allow input access.
+3. Click **Start processing** and allow system audio capture. Reopen the app if prompted.
 4. Play a new song in the Mac Music app. For richer metadata and artwork, enable Music access in Settings → Accounts and approve Automation. Volume key control is optional.
 
 **Pause playback before quitting or stopping processing.** Software mute and attenuation end when processing stops.
+
+<details>
+<summary>Older Macs and optional fallback</summary>
+
+The current installer also runs on macOS 13 through 14.3, where [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole) and audio input permission are required. On newer Macs this is an optional fallback. If you already use native capture, leave it enabled.
+
+</details>
 
 ## How 16.4 works
 
