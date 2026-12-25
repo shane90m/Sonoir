@@ -1,6 +1,7 @@
 import SwiftUI
 
 final class AutoEQViewUIState: ObservableObject {
+    var request = UUID()
     @Published var searchText = ""
     @Published var selectedHeadphone: AutoEQHeadphone? = nil
 }
@@ -35,6 +36,7 @@ struct AutoEQView: View {
         }
         .padding()
         .frame(width: 400, height: 450)
+        .onDisappear { ui.request = UUID() }
         .onAppear {
             // Delay focus to ensure view is ready
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
@@ -219,7 +221,11 @@ struct AutoEQView: View {
     }
 
     private func applyAutoEQ(_ headphone: AutoEQHeadphone) {
+        let request = UUID()
+        ui.request = request
+        let device = eqModel.currentDeviceUID
         autoEQManager.fetchEQ(for: headphone) { result in
+            guard request == ui.request, device == eqModel.currentDeviceUID else { return }
             switch result {
             case .success(let bands):
                 router.userDidAdjust()

@@ -1,3 +1,4 @@
+import GameController
 import AVFoundation
 import CoreAudio
 import AudioToolbox
@@ -7,18 +8,169 @@ import Combine
 class AudioEngine: ObservableObject {
     private var inputUnit: AudioUnit?
     private var outputUnit: AudioUnit?
-    private var parametricEQ: ParametricEQ?
+    @Published private(set) var native = false
+    let volumeKeys = VolumeKeys()
+    private var keyPreference:String { "sm_keys_" + (outputDeviceUID ?? "") }
+    var keysWanted:Bool { UserDefaults.standard.bool(forKey:keyPreference) }
+    func toggleKeys() {
+        let enable = !keysWanted
+        UserDefaults.standard.set(enable,forKey:keyPreference)
+        if enable { retryKeys() } else { updateKeys() }
+    }
+    private var keyObserver:NSObjectProtocol?
+    private var nextKeys=Date.distantPast
+    private var keyDelay=1.0
+    private var pendingKeys:DispatchWorkItem?
+    private func refreshKeys(){
+        pendingKeys?.cancel()
+        let job=DispatchWorkItem { [weak self] in
+            guard let self,self.isRunning,self.native,self.keysWanted else {return}
+            self.nextKeys = .distantPast
+            self.volumeKeys.stop()
+            self.updateKeys()
+        }
+        pendingKeys=job
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.6,execute:job)
+    }
+    func retryKeys() {
+        nextKeys = .distantPast
+        volumeKeys.stop()
+        updateKeys()
+        if isRunning && native && keysWanted && !volumeKeys.active && !AXIsProcessTrusted() {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+    }
+    private func updateKeys() {
+        if isRunning && native && keysWanted && outputDeviceUID != nil {
+            if volumeKeys.active {keyDelay=1;return}
+            guard Date()>=nextKeys else {return}
+            volumeKeys.start()
+            if volumeKeys.active {keyDelay=1;nextKeys = .distantPast}
+            else {nextKeys=Date().addingTimeInterval(keyDelay);keyDelay=min(30,keyDelay*2)}
+        } else { volumeKeys.stop() }
+    }
+    private var capture: AnyObject?
+    var sourceDevice: AudioDeviceID? { native ? systemDefaultOutputDevice() : selectedInputDeviceID }
+    func selectNative(_ value: Bool) {
+        guard !isRunning else { return }
+        native = value
+        if let id = selectedOutputDeviceID {
+            outputDeviceNeedsVolumeControl = native || !DeviceInfo.hasHardwareVolumeControl(id)
+        }
+        UserDefaults.standard.set(value, forKey:"sm_native")
+        if value, let id = systemDefaultOutputDevice(), id != selectedInputDeviceID,
+           getDeviceName(id)?.lowercased().contains("blackhole") == false {
+            setOutputDevice(id)
+        }
+        errorMessage = nil
+    }
+    private var rate = 0.0
+    private var render: OpaquePointer { analyzer.render }
+    private var ownedRoute: (input: String, previous: String)?
+    private var previousFill: UInt32?
+    private var trendStart: (frames: UInt64, fill: UInt32, drops: UInt64)?
+    private var drift = "Measuring buffer trend"
+    @Published private(set) var audioDiagnostics = [String]()
+    private var headroom = Headroom()
+    var automatic: () -> Bool = { false }
+    var matchingID: () -> String? = { nil }
+    var trackPlan:()->(Float,Float)? = {nil}
+    func clearTrackPlan(){
+        matchCut=0
+        headroom=Headroom()
+        if isRunning { publish() }
+    }
+    private var matchCut:Float=0
+    private var windowTrack:String?
+    private var trackFrames:Double=0, trackHeavy:Double=0
+    private var lastWindow:(frames:UInt64,limited:UInt64,stress:UInt64)=(0,0,0)
+    private var previousEnhanced=false
+    private var mix = MixPlan(bands:Array(repeating:0,count:10),gain:1)
+    @Published private(set) var renderedBands:[Float] = []
+    var permissionLabel:String {
+        let os=ProcessInfo.processInfo.operatingSystemVersion
+        if os.majorVersion>27 || (os.majorVersion==27 && os.minorVersion>=3) {return "System & App Protection Override"}
+        return os.majorVersion==27 ? "Device Control and Data Access" : "Accessibility"
+    }
+    func feature(_ key:String)->Bool {
+        if key=="mr4" {
+            guard let uid=outputDeviceUID else {return false}
+            let initial=false
+            return UserDefaults.standard.object(forKey:"sm15_mr4_"+uid) as? Bool ?? initial
+        }
+        #if PUBLIC_RELEASE
+        if key=="match" {return UserDefaults.standard.bool(forKey:"sm15_match")}
+        #endif
+        return UserDefaults.standard.object(forKey:"sm15_"+key) as? Bool ?? true
+    }
+    func toggleFeature(_ key:String) {
+        let suffix=key=="mr4" ? "_"+(outputDeviceUID ?? "") : ""
+        UserDefaults.standard.set(!feature(key),forKey:"sm15_"+key+suffix)
+        if !feature("match") {matchCut=0}
+        publish()
+    }
+    private var level:Float { outputDeviceNeedsVolumeControl ? softwareVolume : 1 }
+    private var enhanced:Bool { automatic() && !eqBypassed && feature("enhanced") }
+    var equipmentKey:String {"sm164_equipment_"+(outputDeviceUID ?? "unknown")}
+    var equipment:String {
+        get {UserDefaults.standard.string(forKey:equipmentKey) ?? "Automatic"}
+        set {UserDefaults.standard.set(newValue,forKey:equipmentKey);objectWillChange.send();publish()}
+    }
+    var detectedEquipment:String {
+        if equipment != "Automatic" {return equipment}
+        let name=(outputDeviceName ?? "").lowercased()
+        if name.contains("macbook") || name.contains("built-in") {return "Built-in speakers"}
+        if name.contains("airpods") || name.contains("headphone") {return "Headphones"}
+        if name.contains("usb") {return "External speakers"}
+        return "Unknown / display"
+    }
+    func startDefault(){
+        guard !isRunning else {return}
+        if native {
+            guard let id=systemDefaultOutputDevice(),let name=getDeviceName(id),!name.lowercased().contains("blackhole") else {
+                errorMessage="Select a physical output in System Settings → Sound first.";return
+            }
+            setOutputDevice(id)
+        } else if let id=systemDefaultOutputDevice(),let input=AudioDeviceManager().findBlackHole(),input.id != id {
+            setInputDevice(input.id);setOutputDevice(id)
+        }
+        start()
+    }
+    private func publish() {
+        guard rate > 0 else { return }
+        previousEnhanced=enhanced
+        let base=automatic() ? headroom.apply(eqGains) : eqGains
+        if enhanced {
+            mix=MixPlan.make(base,volume:level,rate:rate,speaker:feature("mr4"),
+                compensate:feature("contour"),match:matchCut,protect:feature("reserve"))
+        } else {
+            mix=MixPlan(bands:base,gain:level)
+        }
+        #if PUBLIC_RELEASE
+        if enhanced && !feature("mr4") {
+            let kind=detectedEquipment
+            let cap:Float=kind=="Built-in speakers" ? 0 : kind=="External speakers" ? 3.5 : 1.5
+            mix.bands[0]=min(0,mix.bands[0])
+            mix.bands[1]=min(cap,mix.bands[1])
+            mix.bands[2]=min(cap+0.75,mix.bands[2])
+        }
+        #endif
+        if renderedBands != mix.bands { renderedBands=mix.bands }
+        SMConfigure(render,mix.bands,eqBypassed,mix.gain)
+    }
+    func confirmRelease() -> Bool {
+        guard native && isRunning else {return true}
+        let alert=NSAlert()
+        alert.messageText="Pause playback before releasing system audio"
+        alert.informativeText="SoundMax volume, mute and limiting will stop. The monitor may play at its full hardware setting."
+        alert.addButton(withTitle:"Keep processing")
+        alert.addButton(withTitle:"Continue")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
 
-    private var ringBuffer: RingBuffer?
-    private let bufferSize: UInt32 = 4096
-
-    // Capture buffers for the input callback, allocated once per start so the audio
-    // thread never allocates.
-    private var captureList: UnsafeMutableAudioBufferListPointer?
-    private let captureCapacity: UInt32 = 16384
-
-    private var limiter: Limiter?
-
+    @Published var waitingForAudio = true
+    private var lastSignal: UInt64 = 0
     @Published var isRunning = false
     @Published var selectedInputDeviceID: AudioDeviceID?
     @Published var selectedOutputDeviceID: AudioDeviceID?
@@ -42,12 +194,6 @@ class AudioEngine: ObservableObject {
     // The engine keeps its own copy of the EQ so every restart comes back with the right curve.
     private var eqGains: [Float] = Array(repeating: 0, count: 10)
     private var eqBypassed = false
-    // Host time of the last output render; written on the audio thread, read by the watchdog.
-    private let lastRenderTime: UnsafeMutablePointer<UInt64> = {
-        let p = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
-        p.initialize(to: 0)
-        return p
-    }()
     private var deviceListListener: AudioObjectPropertyListenerBlock?
     private var defaultOutputListener: AudioObjectPropertyListenerBlock?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -73,6 +219,16 @@ class AudioEngine: ObservableObject {
     static let bandFrequencies: [Float] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
     init() {
+        if #available(macOS 14.4, *) {
+            #if PUBLIC_RELEASE
+            native=UserDefaults.standard.object(forKey:"sm_native") as? Bool ?? true
+            #else
+            native = UserDefaults.standard.object(forKey:"sm_native") as? Bool ?? (AudioDeviceManager().findBlackHole() == nil)
+            #endif
+        }
+        volumeKeys.onFailure={ [weak self] in self?.refreshKeys() }
+        keyObserver=NotificationCenter.default.addObserver(forName:.GCKeyboardDidConnect,object:nil,queue:.main){[weak self] _ in self?.refreshKeys()}
+        _ = GCKeyboard.coalesced
         installRecoveryHooks()
         // Auto-start on launch if audio was running when the app last quit.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
@@ -81,12 +237,14 @@ class AudioEngine: ObservableObject {
     }
 
     deinit {
+        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
         removeRecoveryHooks()
-        lastRenderTime.deallocate()
+        cleanup()
     }
 
     /// Keeps the engine in sync with the EQ model even while the menu bar window is closed.
     func attach(eqModel: EQModel) {
+        volumeKeys.model = eqModel
         setAllGains(eqModel.bands)
         setBypass(!eqModel.isEnabled)
         setVolume(eqModel.volume)
@@ -94,34 +252,31 @@ class AudioEngine: ObservableObject {
         eqModel.$isEnabled.sink { [weak self] in self?.setBypass(!$0) }.store(in: &eqCancellables)
         eqModel.$volume.sink { [weak self] in self?.setVolume($0) }.store(in: &eqCancellables)
         onOutputDeviceChanged = { [weak eqModel] _, uid, name in
-            DispatchQueue.main.async {
-                eqModel?.onDeviceChanged(deviceUID: uid, deviceName: name)
-            }
+            eqModel?.onDeviceChanged(deviceUID: uid, deviceName: name)
         }
     }
 
     func setVolume(_ volume: Float) {
         softwareVolume = max(0.0, min(1.0, volume))
+        publish()
     }
 
-    func setGain(forBand band: Int, gain: Float) {
-        if band >= 0 && band < eqGains.count { eqGains[band] = gain }
-        parametricEQ?.setGain(band: band, gain: gain)
-    }
 
     func setAllGains(_ gains: [Float]) {
-        for (i, g) in gains.enumerated() where i < eqGains.count { eqGains[i] = g }
-        parametricEQ?.setAllGains(gains)
+        guard gains.count == 10 else { return }
+        eqGains = gains
+        publish()
     }
 
     func setBypass(_ bypass: Bool) {
         eqBypassed = bypass
-        parametricEQ?.bypass = bypass
+        publish()
     }
 
     func setInputDevice(_ deviceID: AudioDeviceID) {
         // Re-selecting the same device (e.g. every time the window opens) no longer restarts audio.
-        guard deviceID != selectedInputDeviceID else { return }
+        guard deviceID != selectedInputDeviceID, deviceID != selectedOutputDeviceID else { return }
+        restoreRoute()
         selectedInputDeviceID = deviceID
         if let uid = DeviceInfo.getDeviceUID(deviceID) {
             UserDefaults.standard.set(uid, forKey: RecoveryKeys.inputUID)
@@ -133,16 +288,16 @@ class AudioEngine: ObservableObject {
     }
 
     func setOutputDevice(_ deviceID: AudioDeviceID) {
-        guard deviceID != selectedOutputDeviceID || outputDeviceUID == nil else { return }
+        guard deviceID != selectedInputDeviceID, DeviceInfo.getDeviceUID(deviceID) != nil, getDeviceName(deviceID) != nil,
+              deviceID != selectedOutputDeviceID || outputDeviceUID == nil else { return }
+        let restart = isRunning
+        if restart { stopEngine() }
         updateOutputDeviceInfo(deviceID)
         if let uid = outputDeviceUID {
             UserDefaults.standard.set(uid, forKey: RecoveryKeys.outputUID)
         }
 
-        if isRunning {
-            stopEngine()
-            startEngine()
-        }
+        if restart { startEngine() }
     }
 
     private func updateOutputDeviceInfo(_ deviceID: AudioDeviceID) {
@@ -153,33 +308,26 @@ class AudioEngine: ObservableObject {
            let uid = DeviceInfo.getDeviceUID(deviceID) {
             outputDeviceUID = uid
             outputDeviceName = name
-            outputDeviceNeedsVolumeControl = !DeviceInfo.hasHardwareVolumeControl(deviceID)
+            outputDeviceNeedsVolumeControl = native || !DeviceInfo.hasHardwareVolumeControl(deviceID)
 
             // Notify about device change
             onOutputDeviceChanged?(deviceID, uid, name)
         }
     }
 
-    private func getDeviceName(_ deviceID: AudioDeviceID) -> String? {
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceNameCFString,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        var name: CFString?
-        var size = UInt32(MemoryLayout<CFString?>.size)
-
-        let status = AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nil, &size, &name)
-        guard status == noErr, let deviceName = name else { return nil }
-        return deviceName as String
+    private func getDeviceName(_ id: AudioDeviceID) -> String? {
+        DeviceInfo.stringProperty(id, kAudioDevicePropertyDeviceNameCFString)
     }
 
     /// Called by the Start button.
     func start() {
+        guard (native || selectedInputDeviceID != nil), selectedOutputDeviceID != nil else {
+            errorMessage = "Select BlackHole and an output first"
+            return
+        }
         wantsRunning = true
         failedRecoveries = 0
-        if let id = selectedInputDeviceID, let uid = DeviceInfo.getDeviceUID(id) {
+        if !native, let id = selectedInputDeviceID, let uid = DeviceInfo.getDeviceUID(id) {
             UserDefaults.standard.set(uid, forKey: RecoveryKeys.inputUID)
         }
         if let uid = outputDeviceUID {
@@ -191,52 +339,62 @@ class AudioEngine: ObservableObject {
     /// Called by the Stop button.
     func stop() {
         wantsRunning = false
-        stopEngine()
+        shutdown()
+        errorMessage = nil
     }
 
-    private func startEngine() {
+    func shutdown() {
+        stopEngine()
+        restoreRoute()
+    }
+
+    private func startEngine(restoring:Bool=false) {
         guard !isRunning else { return }
 
-        guard let inputDeviceID = selectedInputDeviceID else {
-            errorMessage = "Please select an input device (BlackHole)"
-            return
-        }
-
-        guard let outputDeviceID = selectedOutputDeviceID else {
-            errorMessage = "Please select an output device"
-            return
-        }
-
+        guard let outputDeviceID = selectedOutputDeviceID else { errorMessage = "Choose an output"; return }
         do {
-            // Get sample rates
-            let inputSampleRate = try getDeviceSampleRate(inputDeviceID)
-            let outputSampleRate = try getDeviceSampleRate(outputDeviceID)
-
-            // Try to match sample rates if different
-            var workingSampleRate = inputSampleRate
-            if inputSampleRate != outputSampleRate {
-                // Try to set output to match input
-                if setDeviceSampleRate(outputDeviceID, sampleRate: inputSampleRate) {
-                    workingSampleRate = inputSampleRate
+            let inputDeviceID: AudioDeviceID
+            if native, #available(macOS 14.4, *) {
+                guard systemDefaultOutputDevice() == outputDeviceID,
+                      getDeviceName(outputDeviceID)?.lowercased().contains("blackhole") == false else {
+                    wantsRunning = false
+                    errorMessage = "Set macOS output to the selected physical speakers first"
+                    return
                 }
-                // If that fails, try to set input to match output
-                else if setDeviceSampleRate(inputDeviceID, sampleRate: outputSampleRate) {
-                    workingSampleRate = outputSampleRate
+                let backend = NativeCapture()
+                inputDeviceID = try backend.open()
+                capture = backend
+                selectedInputDeviceID = inputDeviceID
+            } else {
+                guard let id = selectedInputDeviceID, id != outputDeviceID else {
+                    errorMessage = "Choose BlackHole and a separate output"; return
                 }
-                // If both fail, use a common rate
-                else {
-                    let commonRates: [Double] = [48000, 44100, 96000]
-                    for rate in commonRates {
-                        if setDeviceSampleRate(inputDeviceID, sampleRate: rate) &&
-                           setDeviceSampleRate(outputDeviceID, sampleRate: rate) {
-                            workingSampleRate = rate
-                            break
-                        }
+                guard AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {
+                    if AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
+                        AVCaptureDevice.requestAccess(for:.audio) { _ in }
                     }
+                    errorMessage = "Allow microphone access for BlackHole"; return
+                }
+                inputDeviceID = id
+            }
+            let inputRate = try getDeviceSampleRate(inputDeviceID)
+            let outputRate = try getDeviceSampleRate(outputDeviceID)
+            let supported = 44100.0...384000.0
+            if !native && (inputRate != outputRate || !supported.contains(inputRate)) {
+                // Prefer matching the virtual device to the physical clock.
+                for candidate in [outputRate,inputRate,48000,44100,96000] where supported.contains(candidate) {
+                    if try getDeviceSampleRate(inputDeviceID) != candidate,
+                       !setDeviceSampleRate(inputDeviceID, sampleRate: candidate) { continue }
+                    if try getDeviceSampleRate(outputDeviceID) != candidate,
+                       !setDeviceSampleRate(outputDeviceID, sampleRate: candidate) { continue }
+                    break
                 }
             }
-
-            // Create format - non-interleaved stereo float
+            let workingSampleRate = try getDeviceSampleRate(inputDeviceID)
+            guard supported.contains(workingSampleRate),
+                  try getDeviceSampleRate(outputDeviceID) == workingSampleRate else {
+                throw NSError(domain:"Audio", code:1, userInfo:[NSLocalizedDescriptionKey:"Set both devices to 48 kHz in Audio MIDI Setup"])
+            }
             var streamFormat = AudioStreamBasicDescription(
                 mSampleRate: workingSampleRate,
                 mFormatID: kAudioFormatLinearPCM,
@@ -249,30 +407,28 @@ class AudioEngine: ObservableObject {
                 mReserved: 0
             )
 
-            // Initialize ring buffer
-            ringBuffer = RingBuffer(channels: 2, bytesPerFrame: 8, capacityFrames: bufferSize * 4)
-
-            let list = AudioBufferList.allocate(maximumBuffers: 2)
-            for i in 0..<2 {
-                list[i] = AudioBuffer(mNumberChannels: 1, mDataByteSize: captureCapacity * 4,
-                                      mData: malloc(Int(captureCapacity) * 4))
-            }
-            captureList = list
-            limiter = Limiter(sampleRate: workingSampleRate)
-
             // Create input unit (captures from BlackHole)
             inputUnit = try createInputUnit(deviceID: inputDeviceID, format: &streamFormat)
 
             // Create output unit (plays to output device)
             outputUnit = try createOutputUnit(deviceID: outputDeviceID, format: &streamFormat)
 
-            // Create parametric EQ (with the current curve, not flat)
-            let eq = ParametricEQ(sampleRate: workingSampleRate)
-            eq.setAllGains(eqGains)
-            eq.bypass = eqBypassed
-            parametricEQ = eq
-            analyzer.setSampleRate(workingSampleRate)
-            lastRenderTime.pointee = mach_absolute_time()
+            rate = workingSampleRate
+            analyzer.setSampleRate(rate)
+            analyzer.reset()
+            matchCut=0
+            lastWindow=(0,0,0)
+            windowTrack=nil
+            trackFrames=0; trackHeavy=0
+            SMPrepare(render, inputUnit, rate)
+            lastSignal = 0
+            waitingForAudio = true
+            headroom = Headroom()
+            previousFill = nil
+            trendStart = nil
+            drift = "Measuring buffer trend"
+            audioDiagnostics = []
+            publish()
 
             // Start units
             var status = AudioOutputUnitStart(inputUnit!)
@@ -287,10 +443,18 @@ class AudioEngine: ObservableObject {
                               userInfo: [NSLocalizedDescriptionKey: "Failed to start output unit"])
             }
 
+            nextKeys = .distantPast
             isRunning = true
+            updateKeys()
+            if !native { claimRouteIfNeeded() }
             errorMessage = nil
 
         } catch {
+            if native {
+                // Explicit starts report errors immediately. Retry a previously
+                // working route after transient wake/format failures.
+                if restoring && failedRecoveries<5 { noteFailedRecovery() } else { wantsRunning=false }
+            }
             errorMessage = "Failed to start: \(error.localizedDescription)"
             cleanup()
         }
@@ -317,16 +481,17 @@ class AudioEngine: ObservableObject {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status),
                           userInfo: [NSLocalizedDescriptionKey: "Could not create input audio unit"])
         }
-
+        var committed = false
+        defer { if !committed { AudioComponentInstanceDispose(audioUnit) } }
         // Enable input, disable output
         var enableIO: UInt32 = 1
         status = AudioUnitSetProperty(audioUnit, kAudioOutputUnitProperty_EnableIO,
                                       kAudioUnitScope_Input, 1, &enableIO, UInt32(MemoryLayout<UInt32>.size))
-
+        try check(status, "enable input")
         enableIO = 0
         status = AudioUnitSetProperty(audioUnit, kAudioOutputUnitProperty_EnableIO,
                                       kAudioUnitScope_Output, 0, &enableIO, UInt32(MemoryLayout<UInt32>.size))
-
+        try check(status, "disable input monitoring")
         // Set device
         var deviceIDVar = deviceID
         status = AudioUnitSetProperty(audioUnit, kAudioOutputUnitProperty_CurrentDevice,
@@ -339,21 +504,18 @@ class AudioEngine: ObservableObject {
         // Set format
         status = AudioUnitSetProperty(audioUnit, kAudioUnitProperty_StreamFormat,
                                       kAudioUnitScope_Output, 1, &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
-
+        try check(status, "input format")
         // Set input callback
-        var callbackStruct = AURenderCallbackStruct(
-            inputProc: inputCallback,
-            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
-        )
+        var callbackStruct = SMCaptureCallback(render)
         status = AudioUnitSetProperty(audioUnit, kAudioOutputUnitProperty_SetInputCallback,
                                       kAudioUnitScope_Global, 0, &callbackStruct, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
-
+        try check(status, "capture callback")
         status = AudioUnitInitialize(audioUnit)
         guard status == noErr else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status),
                           userInfo: [NSLocalizedDescriptionKey: "Could not initialize input unit"])
         }
-
+        committed = true
         return audioUnit
     }
 
@@ -377,7 +539,8 @@ class AudioEngine: ObservableObject {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status),
                           userInfo: [NSLocalizedDescriptionKey: "Could not create output audio unit"])
         }
-
+        var committed = false
+        defer { if !committed { AudioComponentInstanceDispose(audioUnit) } }
         // Set device
         var deviceIDVar = deviceID
         status = AudioUnitSetProperty(audioUnit, kAudioOutputUnitProperty_CurrentDevice,
@@ -390,21 +553,18 @@ class AudioEngine: ObservableObject {
         // Set format
         status = AudioUnitSetProperty(audioUnit, kAudioUnitProperty_StreamFormat,
                                       kAudioUnitScope_Input, 0, &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
-
+        try check(status, "output format")
         // Set render callback
-        var callbackStruct = AURenderCallbackStruct(
-            inputProc: outputCallback,
-            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
-        )
+        var callbackStruct = SMPlaybackCallback(render)
         status = AudioUnitSetProperty(audioUnit, kAudioUnitProperty_SetRenderCallback,
                                       kAudioUnitScope_Input, 0, &callbackStruct, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
-
+        try check(status, "output callback")
         status = AudioUnitInitialize(audioUnit)
         guard status == noErr else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status),
                           userInfo: [NSLocalizedDescriptionKey: "Could not initialize output unit"])
         }
-
+        committed = true
         return audioUnit
     }
 
@@ -460,6 +620,7 @@ class AudioEngine: ObservableObject {
     }
 
     private func cleanup() {
+        volumeKeys.stop()
         if let unit = inputUnit {
             AudioOutputUnitStop(unit)
             AudioComponentInstanceDispose(unit)
@@ -470,98 +631,15 @@ class AudioEngine: ObservableObject {
             AudioComponentInstanceDispose(unit)
             outputUnit = nil
         }
-        parametricEQ = nil
-        ringBuffer = nil
-        limiter = nil
-        if let list = captureList {
-            for buffer in list { free(buffer.mData) }
-            free(list.unsafeMutablePointer)
-            captureList = nil
-        }
+        rate = 0
+        capture = nil
+        if native { selectedInputDeviceID = nil }
     }
 
-    // Called when input data is available from BlackHole
-    fileprivate func handleInputCallback(
-        inRefCon: UnsafeMutableRawPointer,
-        ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
-        inTimeStamp: UnsafePointer<AudioTimeStamp>,
-        inBusNumber: UInt32,
-        inNumberFrames: UInt32,
-        ioData: UnsafeMutablePointer<AudioBufferList>?
-    ) -> OSStatus {
-        guard let inputUnit = inputUnit, let ringBuffer = ringBuffer else { return noErr }
-
-        guard let bufferList = captureList, inNumberFrames <= captureCapacity else { return noErr }
-        // AudioUnitRender can change the sizes, so set them every time.
-        for i in 0..<2 {
-            bufferList[i].mDataByteSize = inNumberFrames * 4
-        }
-
-        // Render input
-        let status = AudioUnitRender(inputUnit, ioActionFlags, inTimeStamp, 1, inNumberFrames, bufferList.unsafeMutablePointer)
-
-        if status == noErr {
-            ringBuffer.store(bufferList.unsafeMutablePointer, frameCount: inNumberFrames)
-        }
-
-        return status
-    }
-
-    // Called when output needs data for Scarlett
-    fileprivate func handleOutputCallback(
-        inRefCon: UnsafeMutableRawPointer,
-        ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
-        inTimeStamp: UnsafePointer<AudioTimeStamp>,
-        inBusNumber: UInt32,
-        inNumberFrames: UInt32,
-        ioData: UnsafeMutablePointer<AudioBufferList>?
-    ) -> OSStatus {
-        lastRenderTime.pointee = mach_absolute_time()
-        guard let ioData = ioData, let ringBuffer = ringBuffer else { return noErr }
-
-        // Fetch from ring buffer
-        let fetched = ringBuffer.fetch(ioData, frameCount: inNumberFrames)
-
-        if fetched < inNumberFrames {
-            // Not enough data, zero fill
-            let bufferListPtr = UnsafeMutableAudioBufferListPointer(ioData)
-            for buffer in bufferListPtr {
-                if let data = buffer.mData {
-                    let bytesToZero = Int((inNumberFrames - fetched) * 4)
-                    let offset = Int(fetched * 4)
-                    memset(data.advanced(by: offset), 0, bytesToZero)
-                }
-            }
-        }
-
-        // Measure the track before EQ (copy only; analysis runs on a background queue)
-        if analyzer.isActive {
-            let bufferListPtr = UnsafeMutableAudioBufferListPointer(ioData)
-            if bufferListPtr.count > 0, let left = bufferListPtr[0].mData?.assumingMemoryBound(to: Float.self) {
-                let right = bufferListPtr.count > 1 ? bufferListPtr[1].mData?.assumingMemoryBound(to: Float.self) : nil
-                analyzer.push(left: UnsafePointer(left), right: right.map { UnsafePointer($0) }, count: Int(inNumberFrames))
-            }
-        }
-
-        // Apply EQ processing to the output buffer
-        if let eq = parametricEQ, !eq.bypass {
-            let bufferListPtr = UnsafeMutableAudioBufferListPointer(ioData)
-            for (channelIndex, buffer) in bufferListPtr.enumerated() where channelIndex < 2 {
-                guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
-                eq.process(buffer: data, frameCount: Int(inNumberFrames), channel: channelIndex)
-            }
-        }
-
-        // Software volume and safety limiter, last in the chain.
-        if let limiter {
-            let bufferListPtr = UnsafeMutableAudioBufferListPointer(ioData)
-            if bufferListPtr.count > 0, let left = bufferListPtr[0].mData?.assumingMemoryBound(to: Float.self) {
-                let right = bufferListPtr.count > 1 ? bufferListPtr[1].mData?.assumingMemoryBound(to: Float.self) : nil
-                limiter.process(left: left, right: right, count: Int(inNumberFrames), volume: softwareVolume)
-            }
-        }
-
-        return noErr
+    private func check(_ status: OSStatus, _ operation: String) throws {
+        guard status != noErr else { return }
+        throw NSError(domain:NSOSStatusErrorDomain, code:Int(status),
+                      userInfo:[NSLocalizedDescriptionKey:"\(operation) failed (\(status))"])
     }
 }
 
@@ -585,14 +663,26 @@ extension AudioEngine {
             deviceListListener = devicesBlock
         }
 
-        // 2. macOS switched the system output away from BlackHole to our speakers.
+        // Respect an explicit switch to another output.
         var defaultAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         let defaultBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.keepBlackHoleAsSystemOutput()
+            guard let self else { return }
+            if self.native && self.isRunning && self.systemDefaultOutputDevice() != self.selectedOutputDeviceID {
+                if let old=self.selectedOutputDeviceID, !self.isDeviceAlive(old) {
+                    self.stopEngine()
+                    self.scheduleRecovery(after:2,reason:"output disconnected")
+                    return
+                }
+                self.stop()
+                self.errorMessage = "Output changed — select the new output and start again"
+                return
+            }
+            guard let owned = self.ownedRoute else { return }
+            if self.systemDefaultOutputDevice() != self.deviceID(forUID: owned.input) { self.ownedRoute = nil }
         }
         if AudioObjectAddPropertyListenerBlock(system, &defaultAddress, DispatchQueue.main, defaultBlock) == noErr {
             defaultOutputListener = defaultBlock
@@ -602,11 +692,13 @@ extension AudioEngine {
         let ws = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
             workspaceObservers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.refreshKeys()
                 self?.scheduleRecovery(after: 3.0, reason: name.rawValue)
             })
         }
         let unlocked = Notification.Name("com.apple.screenIsUnlocked")
         distributedObservers.append(DistributedNotificationCenter.default().addObserver(forName: unlocked, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshKeys()
             self?.scheduleRecovery(after: 2.0, reason: "screen unlocked")
         })
 
@@ -652,7 +744,66 @@ extension AudioEngine {
     }
 
     private func watchdogTick() {
+        updateKeys()
         guard wantsRunning else { return }
+        if isRunning {
+            let s = SMInspect(render)
+            waitingForAudio = s.signal == lastSignal
+            lastSignal = s.signal
+            let before = headroom.trim
+            if automatic() && !eqBypassed {
+                headroom.update(frames:s.frames, stressed:s.stressed, gains:enhanced ? mix.bands : eqGains, rate:rate,
+                                volume:mix.gain)
+            } else { headroom = Headroom() }
+            let oldCut=matchCut
+            var desired:Float=0
+            if enhanced && matchingID() != nil {
+                if let (loud,peak)=trackPlan() {
+                    let margin=20*log10(max(level,0.00001))
+                    desired=max(feature("match") ? loud:0,feature("reserve") ? max(0,peak+margin):0)
+                } else if feature("match") {desired=analyzer.trackCut}
+            }
+            matchCut += min(0.5,max(-0.5,desired-matchCut))
+            if headroom.trim != before || oldCut != matchCut || previousEnhanced != enhanced { publish() }
+            let count=Double(max(1,s.frames &- lastWindow.frames))
+            let currentID=matchingID()
+            if currentID != windowTrack {
+                windowTrack=currentID
+                trackFrames=0; trackHeavy=0
+            } else if currentID != nil && !waitingForAudio {
+                trackFrames+=count
+                trackHeavy+=Double(s.stressed &- lastWindow.stress)
+            }
+            let busy=100*Double(s.limited &- lastWindow.limited)/count
+            let heavy=100*Double(s.stressed &- lastWindow.stress)/count
+            lastWindow=(s.frames,s.limited,s.stressed)
+            let delta = Int(s.fill) - Int(previousFill ?? s.fill)
+            previousFill = s.fill
+            let drops = s.underruns + s.overruns
+            if let start = trendStart, start.drops == drops {
+                let elapsed = Double(s.frames - start.frames) / rate
+                if elapsed >= 60 {
+                    let change = Double(Int(s.fill) - Int(start.fill))
+                    drift = String(format:"Buffer trend %+.0f frames/min", change * 60 / elapsed)
+                    trendStart = (s.frames, s.fill, drops)
+                }
+            } else {
+                trendStart = (s.frames, s.fill, drops)
+                drift = "Measuring buffer trend"
+            }
+            let reduction = -20 * log10(max(0.000001, Double(s.minimumGain)))
+            let percent = Double(s.limited) * 100 / Double(max(1,s.frames))
+            audioDiagnostics = [
+                "\(Int(rate)) Hz · buffer \(s.fill) frames (Δ \(delta))",
+                String(format:"Last interval · limiting %.1f%% · >1 dB %.1f%%",busy,heavy),
+                String(format:"Reserve %.1f dB · extra level cut %.1f dB",mix.reserve,mix.match),
+                drift, String(format:"Automatic boost reduction %.2f dB",headroom.trim),
+                "Under \(s.underruns) · over \(s.overruns) · I/O errors \(s.errors) · analysis skips \(s.skipped)",
+                String(format:"Limiter max %.1f dB · active %.1f%% · clamps %llu", reduction, percent, s.clamps)]
+        }
+        if isRunning && trackFrames>0 {
+            audioDiagnostics.append(String(format:"Track · >1 dB %.2f%% over %.0f s",min(100,100*trackHeavy/trackFrames),trackFrames/rate))
+        }
         if isRunning && renderIsFresh(maxAge: 2.0) {
             failedRecoveries = 0
             return
@@ -677,15 +828,28 @@ extension AudioEngine {
             return
         }
 
-        let savedInputID = defaults.string(forKey: RecoveryKeys.inputUID).flatMap { deviceID(forUID: $0) }
-        guard let inputID = savedInputID ?? selectedInputDeviceID, isDeviceAlive(inputID) else {
+        if native {
+            if isRunning && selectedOutputDeviceID == outputID && renderIsFresh(maxAge:2) { return }
+            stopEngine()
+            updateOutputDeviceInfo(outputID)
+            guard systemDefaultOutputDevice()==outputID else {
+                errorMessage="Waiting for saved system output"
+                noteFailedRecovery()
+                return
+            }
+            startEngine(restoring:true)
+            if isRunning { failedRecoveries=0 }
+            return
+        }
+        let saved = defaults.string(forKey: RecoveryKeys.inputUID)
+        let resolved = saved == nil ? selectedInputDeviceID : saved.flatMap { deviceID(forUID: $0) }
+        guard let inputID = resolved, isDeviceAlive(inputID) else {
             if isRunning { stopEngine() }
             errorMessage = "Waiting for BlackHole…"
             noteFailedRecovery()
             return
         }
 
-        keepBlackHoleAsSystemOutput(blackHole: inputID)
 
         // Already healthy on the right devices: leave it alone (no audible gap).
         if isRunning,
@@ -715,27 +879,30 @@ extension AudioEngine {
         let delay = min(30.0, 1.5 * pow(2.0, Double(min(failedRecoveries, 5))))
         nextRecoveryAllowed = Date().addingTimeInterval(delay)
     }
-
-    /// If macOS points system output straight at our speakers (bypassing the EQ), point it back at BlackHole.
-    /// Any other choice you make (AirPods etc.) is left alone.
-    private func keepBlackHoleAsSystemOutput(blackHole knownBlackHole: AudioDeviceID? = nil) {
-        guard wantsRunning,
-              let blackHole = knownBlackHole ?? selectedInputDeviceID,
-              let current = systemDefaultOutputDevice(),
-              current != blackHole,
-              let currentUID = DeviceInfo.getDeviceUID(current),
-              currentUID == UserDefaults.standard.string(forKey: RecoveryKeys.outputUID) else { return }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var newDefault = blackHole
-        let status = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
-                                                UInt32(MemoryLayout<AudioDeviceID>.size), &newDefault)
-        if status == noErr { NSLog("SoundMax: set system output back to BlackHole") }
+    // Only reverse a route we actually changed, and only while it still belongs to us.
+    private func claimRouteIfNeeded() {
+        guard let input = selectedInputDeviceID, let output = selectedOutputDeviceID,
+              systemDefaultOutputDevice() == output,
+              getDeviceName(input)?.lowercased().contains("blackhole") == true,
+              let source = DeviceInfo.getDeviceUID(input), let previous = outputDeviceUID else { return }
+        if setDefault(input) { ownedRoute = (source, previous) }
     }
 
+    private func restoreRoute() {
+        defer { ownedRoute = nil }
+        guard let owned = ownedRoute, let input = deviceID(forUID: owned.input),
+              systemDefaultOutputDevice() == input, let previous = deviceID(forUID: owned.previous),
+              isDeviceAlive(previous) else { return }
+        _ = setDefault(previous)
+    }
+
+    private func setDefault(_ id: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDefaultOutputDevice,
+            mScope:kAudioObjectPropertyScopeGlobal, mElement:kAudioObjectPropertyElementMain)
+        var target = id
+        return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+            UInt32(MemoryLayout<AudioDeviceID>.size), &target) == noErr
+    }
     private func systemDefaultOutputDevice() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -778,7 +945,10 @@ extension AudioEngine {
     }
 
     private func renderIsFresh(maxAge seconds: Double) -> Bool {
-        let last = lastRenderTime.pointee
+        guard let input = selectedInputDeviceID, let output = selectedOutputDeviceID,
+              (try? getDeviceSampleRate(input)) == rate, (try? getDeviceSampleRate(output)) == rate else { return false }
+        let stats = SMInspect(render)
+        let last = min(stats.inputTime, stats.outputTime)
         guard last != 0 else { return false }
         var timebase = mach_timebase_info_data_t()
         mach_timebase_info(&timebase)
@@ -788,104 +958,3 @@ extension AudioEngine {
         return nanos < seconds * 1_000_000_000
     }
 }
-
-// Ring buffer for passing audio between input and output callbacks
-class RingBuffer {
-    private var buffer: UnsafeMutablePointer<Float>
-    private let capacityFrames: UInt32
-    private let channels: UInt32
-    private var writeIndex: UInt32 = 0
-    private var readIndex: UInt32 = 0
-    private let lock = NSLock()
-
-    init(channels: UInt32, bytesPerFrame: UInt32, capacityFrames: UInt32) {
-        self.channels = channels
-        self.capacityFrames = capacityFrames
-        buffer = UnsafeMutablePointer<Float>.allocate(capacity: Int(capacityFrames * channels))
-        buffer.initialize(repeating: 0, count: Int(capacityFrames * channels))
-    }
-
-    deinit {
-        buffer.deallocate()
-    }
-
-    func store(_ bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: UInt32) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let bufferListPtr = UnsafeMutableAudioBufferListPointer(bufferList)
-
-        for frame in 0..<frameCount {
-            for (channelIndex, audioBuffer) in bufferListPtr.enumerated() where channelIndex < Int(channels) {
-                if let data = audioBuffer.mData?.assumingMemoryBound(to: Float.self) {
-                    let destIndex = Int((writeIndex + frame) % capacityFrames) * Int(channels) + channelIndex
-                    buffer[destIndex] = data[Int(frame)]
-                }
-            }
-        }
-
-        writeIndex = (writeIndex + frameCount) % capacityFrames
-    }
-
-    func fetch(_ bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: UInt32) -> UInt32 {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let available = (writeIndex >= readIndex) ? (writeIndex - readIndex) : (capacityFrames - readIndex + writeIndex)
-        let toRead = min(frameCount, available)
-
-        let bufferListPtr = UnsafeMutableAudioBufferListPointer(bufferList)
-
-        for frame in 0..<toRead {
-            for (channelIndex, audioBuffer) in bufferListPtr.enumerated() where channelIndex < Int(channels) {
-                if let data = audioBuffer.mData?.assumingMemoryBound(to: Float.self) {
-                    let srcIndex = Int((readIndex + frame) % capacityFrames) * Int(channels) + channelIndex
-                    data[Int(frame)] = buffer[srcIndex]
-                }
-            }
-        }
-
-        readIndex = (readIndex + toRead) % capacityFrames
-        return toRead
-    }
-}
-
-// C callbacks that forward to the AudioEngine instance
-private func inputCallback(
-    inRefCon: UnsafeMutableRawPointer,
-    ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
-    inTimeStamp: UnsafePointer<AudioTimeStamp>,
-    inBusNumber: UInt32,
-    inNumberFrames: UInt32,
-    ioData: UnsafeMutablePointer<AudioBufferList>?
-) -> OSStatus {
-    let engine = Unmanaged<AudioEngine>.fromOpaque(inRefCon).takeUnretainedValue()
-    return engine.handleInputCallback(
-        inRefCon: inRefCon,
-        ioActionFlags: ioActionFlags,
-        inTimeStamp: inTimeStamp,
-        inBusNumber: inBusNumber,
-        inNumberFrames: inNumberFrames,
-        ioData: ioData
-    )
-}
-
-private func outputCallback(
-    inRefCon: UnsafeMutableRawPointer,
-    ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
-    inTimeStamp: UnsafePointer<AudioTimeStamp>,
-    inBusNumber: UInt32,
-    inNumberFrames: UInt32,
-    ioData: UnsafeMutablePointer<AudioBufferList>?
-) -> OSStatus {
-    let engine = Unmanaged<AudioEngine>.fromOpaque(inRefCon).takeUnretainedValue()
-    return engine.handleOutputCallback(
-        inRefCon: inRefCon,
-        ioActionFlags: ioActionFlags,
-        inTimeStamp: inTimeStamp,
-        inBusNumber: inBusNumber,
-        inNumberFrames: inNumberFrames,
-        ioData: ioData
-    )
-}
-

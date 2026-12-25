@@ -19,7 +19,7 @@ struct ContentView: View {
     @StateObject private var deviceManager = AudioDeviceManager()
     @StateObject private var presetManager = PresetManager()
 
-    @StateObject private var launchAtLogin = LaunchAtLogin()
+    @EnvironmentObject var launchAtLogin:LaunchAtLogin
 
     @EnvironmentObject var router: GenreRouter
     @Environment(\.colorScheme) private var scheme
@@ -31,7 +31,7 @@ struct ContentView: View {
                 .padding(.top, 23)
             curveControls
                 .padding(.top, 20)
-            EQPlotView(gains: eqModel.bands,
+            EQPlotView(gains: audioEngine.isRunning && eqModel.isEnabled && router.enabled && audioEngine.renderedBands.count==10 ? audioEngine.renderedBands : eqModel.bands,
                        assigned: router.enabled ? router.baseGains : nil,
                        curveName: curveName,
                        enabled: eqModel.isEnabled) { band, gain in
@@ -56,8 +56,6 @@ struct ContentView: View {
         .frame(width: 434)
         .onAppear {
             deviceManager.refreshDevices()
-            setupDeviceChangeCallback()
-            syncEQToEngine()
             autoSelectDevices()
             ui.selectedOutputID = audioEngine.selectedOutputDeviceID
         }
@@ -69,29 +67,11 @@ struct ContentView: View {
         .onReceive(audioEngine.$selectedInputDeviceID) { id in
             if ui.selectedInputID != id { ui.selectedInputID = id }
         }
-        .onChange(of: eqModel.bands) { newValue in
-            audioEngine.setAllGains(newValue)
-        }
-        .onChange(of: eqModel.isEnabled) { newValue in
-            audioEngine.setBypass(!newValue)
-        }
-        .onChange(of: eqModel.volume) { newValue in
-            audioEngine.setVolume(newValue)
-        }
         .sheet(isPresented: $ui.showingSavePreset) {
             savePresetSheet
         }
     }
 
-    private func setupDeviceChangeCallback() {
-        audioEngine.onOutputDeviceChanged = { _, uid, name in
-            DispatchQueue.main.async {
-                eqModel.onDeviceChanged(deviceUID: uid, deviceName: name)
-                // Sync volume from profile to engine
-                audioEngine.setVolume(eqModel.volume)
-            }
-        }
-    }
 
     private var header: some View {
         HStack(spacing: 10) {
@@ -112,12 +92,6 @@ struct ContentView: View {
                 .foregroundColor(.secondary)
                 .frame(width: 26, height: 26)
                 .overlay(PopupOverlay(accessibilityName: "Settings", help: "Settings", items: gearItems))
-                .popover(isPresented: $router.showingSettings) {
-                    GenreSettingsView()
-                        .environmentObject(router)
-                        .environmentObject(eqModel)
-                }
-
             Toggle("Enable EQ", isOn: $eqModel.isEnabled)
                 .toggleStyle(.switch)
                 .controlSize(.small)
@@ -128,48 +102,20 @@ struct ContentView: View {
     }
 
     private func gearItems() -> [PopupItem] {
-        var items: [PopupItem] = [
-            PopupItem(title: "Accounts, curves and learning…") { router.showingSettings = true },
-            .separator
-        ]
-        if let device = eqModel.currentDeviceName {
-            if eqModel.hasDeviceProfile {
-                items.append(PopupItem(title: "Profile saved for \(device)"))
-                items.append(PopupItem(title: "Delete output profile") { eqModel.deleteCurrentDeviceProfile() })
-            } else {
-                items.append(PopupItem(title: "Save output profile for \(device)") { eqModel.saveCurrentAsDeviceProfile() })
-            }
-            items.append(.separator)
+        let host=SoundMaxApp.shared
+        var items=[PopupItem(title:"Settings…"){host.preferences()},.separator,
+                   PopupItem(title:"Launch at login",checked:launchAtLogin.isEnabled){launchAtLogin.isEnabled.toggle()}]
+        if audioEngine.native && audioEngine.outputDeviceUID != nil {
+            items.append(PopupItem(title:"Use volume keys",checked:audioEngine.keysWanted){audioEngine.toggleKeys()})
         }
-        items.append(PopupItem(title: "Launch at login", checked: launchAtLogin.isEnabled) {
-            launchAtLogin.isEnabled.toggle()
-        })
-        items.append(PopupItem(title: audioEngine.isRunning ? "Stop processing" : "Start processing") {
-            if audioEngine.isRunning { audioEngine.stop() } else { audioEngine.start() }
-        })
-        // Where Spotify and the cover art stand, so a problem isn't silent.
+        items.append(PopupItem(title:audioEngine.isRunning ? "Stop processing":"Start processing"){host.process()})
         items.append(.separator)
-        if !router.isConnected {
-            items.append(PopupItem(title: "Spotify: not connected (playlist rules are off)"))
-        } else if let problem = router.spotifyProblem {
-            items.append(PopupItem(title: "Spotify problem: " + String(problem.prefix(70))))
-        } else {
-            items.append(PopupItem(title: "Spotify: connected"))
-        }
-        if let track = router.track {
-            items.append(PopupItem(title: track.artworkURL == nil ? "Cover art: no address found" : "Cover art: address found"))
-        }
-        // What the app is doing, in its own words.
-        let diagnostics = [router.enabled ? router.status : "",
-                           router.enabled ? router.adaptiveNote : "",
-                           audioEngine.errorMessage ?? ""].filter { !$0.isEmpty }
-        if !diagnostics.isEmpty {
-            items.append(.separator)
-            items += diagnostics.map { PopupItem(title: String($0.prefix(90))) }
-        }
+        items.append(PopupItem(title:"Output profile…"){host.open("Audio")})
+        items.append(PopupItem(title:"Audio enhancements…"){host.open("Intelligence")})
+        items.append(PopupItem(title:"Audio diagnostics…"){host.open("Diagnostics")})
         items.append(.separator)
-        items.append(PopupItem(title: "Help") { ui.showingHelp = true })
-        items.append(PopupItem(title: "Quit SoundMax") { NSApplication.shared.terminate(nil) })
+        items.append(PopupItem(title:"Help"){ui.showingHelp=true})
+        items.append(PopupItem(title:"Quit SoundMax"){host.quit()})
         return items
     }
 
@@ -230,7 +176,7 @@ struct ContentView: View {
         guard router.enabled else { return presetName }
         // A preset picked for now shows its name; a dragged band keeps the assigned name.
         if router.temporarilyAdjusted && presetName != "Custom" { return presetName }
-        return router.activeCurve?.title ?? "Normal"
+        return router.independent ? "Recording" : (router.activeCurve?.title ?? "Normal")
     }
 
     private var curveControls: some View {
@@ -349,14 +295,7 @@ struct ContentView: View {
     /// Mute is software volume at zero. The level to return to is remembered per output,
     /// so it survives closing the app while muted.
     private func toggleMute() {
-        let key = "mute_previous_volume_" + (audioEngine.outputDeviceUID ?? "default")
-        if eqModel.volume > 0 {
-            UserDefaults.standard.set(eqModel.volume, forKey: key)
-            eqModel.volume = 0
-        } else {
-            let previous = UserDefaults.standard.float(forKey: key)
-            eqModel.volume = previous > 0 ? previous : 0.25     // nothing remembered: come back quietly
-        }
+        eqModel.toggleSoftwareMute()
     }
 
     // MARK: - Auto EQ
@@ -366,7 +305,7 @@ struct ContentView: View {
         if let source = router.matchSource, let curve = router.activeCurve {
             return "\(source) · \(curve.title)"
         }
-        return "Playlist & genre"
+        return router.independent ? "Individual tracks" : "Playlist & genre"
     }
 
     private var autoRow: some View {
@@ -404,7 +343,7 @@ struct ContentView: View {
 
     private func deviceField(title: String, symbol: String, selected: AudioDeviceID?,
                              devices: [AudioDevice], items: @escaping () -> [PopupItem]) -> some View {
-        let name = devices.first { $0.id == selected }?.name ?? "Select…"
+        let name = title == "Input" && audioEngine.native ? "System audio" : (devices.first { $0.id == selected }?.name ?? "Select…")
         return HStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(.system(size: 14))
@@ -433,14 +372,16 @@ struct ContentView: View {
 
     private func deviceItems(input: Bool) -> [PopupItem] {
         deviceManager.refreshDevices()
+        if input && audioEngine.native { return [PopupItem(title:"Native system capture")] }
         let devices = input ? deviceManager.inputDevices : deviceManager.outputDevices
         let selected = input ? ui.selectedInputID : ui.selectedOutputID
-        return devices.map { device in
+        return devices.filter { $0.id != (input ? ui.selectedOutputID : ui.selectedInputID) }.map { device in
             PopupItem(title: device.name, checked: device.id == selected) {
                 if input {
                     ui.selectedInputID = device.id
                     audioEngine.setInputDevice(device.id)
                 } else {
+                    guard device.id == audioEngine.selectedOutputDeviceID || audioEngine.confirmRelease() else { return }
                     ui.selectedOutputID = device.id
                     audioEngine.setOutputDevice(device.id)
                 }
@@ -476,13 +417,14 @@ struct ContentView: View {
         .frame(width: 280)
     }
 
-    private func syncEQToEngine() {
-        audioEngine.setAllGains(eqModel.bands)
-        audioEngine.setBypass(!eqModel.isEnabled)
-    }
-
     private func autoSelectDevices() {
-        if let blackhole = deviceManager.findBlackHole() {
+        if audioEngine.selectedOutputDeviceID == nil,
+           UserDefaults.standard.string(forKey:"recovery_output_uid") == nil,
+           let current = deviceManager.getDefaultOutputDevice(),
+           deviceManager.outputDevices.contains(where:{ $0.id == current && !$0.name.lowercased().contains("blackhole") }) {
+            audioEngine.setOutputDevice(current)
+        }
+        if !audioEngine.native, audioEngine.selectedInputDeviceID == nil, let blackhole = deviceManager.findBlackHole() {
             ui.selectedInputID = blackhole.id
             audioEngine.setInputDevice(blackhole.id)
         }

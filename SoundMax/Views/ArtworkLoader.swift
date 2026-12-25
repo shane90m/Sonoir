@@ -22,27 +22,41 @@ final class ArtworkLoader: ObservableObject {
     private var wanted: URL?
     private var task: URLSessionDataTask?
 
-    func load(_ url: URL?) {
-        if url == wanted && (image != nil || url == nil) { return }
+    private var failed = Set<URL>()
+    func load(_ url: URL?, alternate: URL?, report: @escaping (String) -> Void) {
+        if wanted != url { failed.removeAll() }
         wanted = url
         task?.cancel()
-        guard let url else {
-            image = nil
-            return
-        }
-        if let cached = Self.cache.object(forKey: url as NSURL) {
-            image = cached
-            return
-        }
-        image = nil       // never leave the last track's cover up
-        task = Self.session.dataTask(with: url) { [weak self] data, _, _ in
-            guard let data, let loaded = NSImage(data: data) else { return }
-            DispatchQueue.main.async {
-                Self.cache.setObject(loaded, forKey: url as NSURL)
-                guard let self, self.wanted == url else { return }
-                self.image = loaded
+        image = nil
+        guard let url else { return }
+        let choices = [url,alternate].compactMap { $0 }.filter { $0.scheme == "https" && !failed.contains($0) }
+        func attempt(_ index: Int) {
+            guard index < choices.count else { report("Image unavailable"); return }
+            let address = choices[index]
+            if let cached = Self.cache.object(forKey:address as NSURL) {
+                image = cached
+                report("Loaded")
+                return
             }
+            report("Downloading")
+            task = Self.session.dataTask(with:address) { data,response,error in
+                guard (error as? URLError)?.code != .cancelled else { return }
+                DispatchQueue.main.async {
+                    guard self.wanted == url else { return }
+                    self.task = nil
+                    guard let data, data.count <= 8_000_000, (response as? HTTPURLResponse)?.statusCode == 200,
+                          let loaded = NSImage(data:data), loaded.isValid else {
+                        self.failed.insert(address)
+                        attempt(index+1)
+                        return
+                    }
+                    Self.cache.setObject(loaded,forKey:address as NSURL)
+                    self.image = loaded
+                    report("Loaded")
+                }
+            }
+            task?.resume()
         }
-        task?.resume()
+        attempt(0)
     }
 }

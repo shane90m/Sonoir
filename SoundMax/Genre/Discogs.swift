@@ -11,14 +11,14 @@ enum Discogs {
     /// Styles first (most common first), then broad genres, all lowercased.
     /// Returns [] when Discogs has nothing for this track, and also when the request fails.
     static func genreTags(artist: String, title: String, token: String) async -> [String] {
-        let cleanTitle = clean(title)
+        let cleanTitle = title.lowercased().contains("mix") ? title : clean(title)
         let key = artist.lowercased() + "|" + cleanTitle.lowercased()
         if let cached = cachedTags(key) { return cached }
 
         // First try the structured artist + track search, then a looser free-text search.
         var result = await search(params: [
             URLQueryItem(name: "artist", value: artist),
-            URLQueryItem(name: "track", value: cleanTitle)
+            URLQueryItem(name: "track", value: title)
         ], artist: artist, token: token)
 
         if let tags = result, tags.isEmpty {

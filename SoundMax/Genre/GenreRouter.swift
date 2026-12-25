@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 import Combine
@@ -5,13 +6,16 @@ import Combine
 /// Watches Spotify, works out the right curve for each track, and fades the EQ to it.
 /// Order of decision: playlist rule → ListenBrainz track tags → Discogs styles → MusicBrainz artist tags → your normal device profile.
 final class GenreRouter: ObservableObject {
+    @Published var localOnly = UserDefaults.standard.bool(forKey:"sm_local") {
+        didSet { defaults.set(localOnly,forKey:"sm_local"); leaveTrack() }
+    }
     // Settings (persisted)
     @Published var enabled: Bool = false {
         didSet {
             defaults.set(enabled, forKey: Keys.enabled)
             eqModel.pauseSaving = enabled
             if !enabled {
-                finishMeasuring()
+                leaveTrack()
                 track = nil
                 matchSource = nil
                 activity = .none
@@ -19,7 +23,7 @@ final class GenreRouter: ObservableObject {
                 adjustmentCleared = false
             }
             updateAnalyzerActive()
-            if enabled { refreshNow() } else { returnToDefault(reason: "Auto EQ off") }
+            if enabled { setBase(eqModel.baseline, key:"browser", perTrack:false); refreshNow() } else { returnToDefault(reason: "Auto EQ off") }
         }
     }
     @Published var clientID: String = "" {
@@ -33,7 +37,7 @@ final class GenreRouter: ObservableObject {
     @Published var listenBrainzToken: String = "" {
         didSet {
             let token = listenBrainzToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            if token.isEmpty { Keychain.delete("listenbrainz_token") } else { Keychain.save("listenbrainz_token", token) }
+            scheduleCredential("listenbrainz_token", token)
         }
     }
 
@@ -41,8 +45,23 @@ final class GenreRouter: ObservableObject {
     @Published var discogsToken: String = "" {
         didSet {
             let token = discogsToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            if token.isEmpty { Keychain.delete("discogs_token") } else { Keychain.save("discogs_token", token) }
+            scheduleCredential("discogs_token", token)
         }
+    }
+
+    private var pendingTokens: [String:String] = [:]
+    private func scheduleCredential(_ key:String, _ token:String) {
+        pendingTokens[key] = token
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.8) { [weak self] in
+            guard self?.pendingTokens[key] == token else { return }
+            self?.commitCredential(key)
+        }
+    }
+
+    private func commitCredential(_ key:String) {
+        guard let value = pendingTokens.removeValue(forKey:key) else { return }
+        let success = value.isEmpty ? Keychain.delete(key) : Keychain.save(key,value)
+        if !success { lastError = "Could not update the credential in Keychain." }
     }
 
     /// Measure each track and nudge the curve to suit that recording.
@@ -50,6 +69,11 @@ final class GenreRouter: ObservableObject {
         didSet {
             defaults.set(adaptiveEnabled, forKey: Keys.adaptive)
             updateAnalyzerActive()
+            if independent {
+                finishRecording()
+                if enabled,let id=currentTrackID {beginRecording(id)}
+                return
+            }
             if adaptiveEnabled {
                 restartAdaptiveForCurrentTrack()
             } else if let base = baseGains {
@@ -73,6 +97,7 @@ final class GenreRouter: ObservableObject {
         var title: String
         var artist: String
         var artworkURL: URL?
+        var alternateURL: URL? = nil
     }
     enum Activity {
         case none, identifying, matching, curveApplied, learning, fineTuning, remembered, systemAudio
@@ -102,22 +127,215 @@ final class GenreRouter: ObservableObject {
     private var correction = AdaptiveReferences.zeros
     private var adaptiveKey = "default"
     private var adaptiveGeneration = 0
-    private var spotifyPlaying = false
+    var matchingID:String? { enabled && adaptiveEnabled && trackPlaying ? currentTrackID : nil }
+    var auditNote:String {
+        if independent { return adaptiveNote.isEmpty ? "Independent recording" : adaptiveNote }
+        let peak = correction.map { abs($0) }.max() ?? 0
+        return String(format:"%@ · adaptive peak %.1f dB · %d references",adaptiveKey,peak,references.count(for:adaptiveKey))
+    }
+    @Published private(set) var independent = UserDefaults.standard.object(forKey:"sm16_independent") as? Bool ?? true
+    let recordings=RecordingStore()
+    @Published var signature=UserDefaults.standard.object(forKey:"sm163_tone") as? Bool ?? true {
+        didSet {defaults.set(signature,forKey:"sm163_tone");lastSections=0;recordingTick()}
+    }
+    private var recordingID:String?
+    private var lastSections=0
+    private(set) var recordingLevel:Float=0
+    private(set) var recordingPeak:Float=0
+    var resetMix:()->Void = {}
+    func switchMode() {
+        if ambient {ambient=false;analyzer.captureRecording(false)}
+        if independent {finishRecording()} else {finishMeasuring()}
+        measuringID=nil; measuringKey=nil
+        adaptiveGeneration+=1; requestGeneration+=1
+        independent.toggle()
+        defaults.set(independent,forKey:"sm16_independent")
+        resetMix()
+        analyzer.reset()
+        if enabled {
+            if trackPlaying { refreshNow() }
+            else { setBase(eqModel.baseline,key:"browser",perTrack:false) }
+        }
+    }
+    // General audio is deliberately transient. Keep no identity or persistent data.
+    private var ambient=false
+    private var ambientWindows=0
+    private var ambientTarget=AdaptiveReferences.zeros
+    private func ambientTick(){
+        guard enabled, independent, adaptiveEnabled, !trackPlaying,candidate==nil,
+              let device=inputDevice(), !LocalPlayback.output(on:device,music:false),
+              !LocalPlayback.output(on:device,music:true) else {
+            if ambient {
+                ambient=false
+                if recordingID==nil {
+                    analyzer.captureRecording(false)
+                    if enabled && independent && !temporarilyAdjusted {fade(to:AdaptiveReferences.zeros)}
+                }
+            }
+            return
+        }
+        if !ambient {
+            ambient=true;ambientWindows=0
+            ambientTarget=AdaptiveReferences.zeros
+            analyzer.captureRecording(true)
+        }
+        guard let live=analyzer.recordingSnapshot(), live.sections.count>ambientWindows else {return}
+        ambientWindows=live.sections.count
+        guard ambientWindows>=2 else {return}
+        var recent=live
+        recent.sections=Array(live.sections.suffix(6))
+        let target=signature ? TonePreference.personal.apply(recent).map{$0*0.55}:recent.cuts
+        if !temporarilyAdjusted && zip(target,ambientTarget).contains(where:{abs($0-$1)>0.2}) {
+            fade(to:target,duration:3)
+            ambientTarget=target
+        }
+        activity = .systemAudio
+        adaptiveNote="Temporary adjustment · no recording saved"
+        if ambientWindows>=12 {analyzer.captureRecording(true);ambientWindows=0}
+    }
+    private func beginRecording(_ id:String) {
+        ambient=false
+        guard recordingID != id else {return}
+        resetMix()
+        recordingID=id; lastSections=0
+        recordings.open(id)
+        analyzer.captureRecording(adaptiveEnabled)
+        activeCurve=nil; matchSource=nil
+        baseGains=AdaptiveReferences.zeros
+        correction=AdaptiveReferences.zeros
+        status="Independent recording"
+        adaptiveNote=adaptiveEnabled ? "Measuring this recording" : "Learning off"
+        activity=adaptiveEnabled ? .learning : .curveApplied
+        fade(to:AdaptiveReferences.zeros,duration:0.8)
+    }
+    private func finishRecording(discard:Bool=false) {
+        guard let id=recordingID else {return}
+        if !discard,let live=analyzer.recordingSnapshot(){recordings.save(id,live)}
+        analyzer.captureRecording(false)
+        recordingID=nil; recordingLevel=0; recordingPeak=0
+        resetMix()
+    }
+    private func recordingTick(){
+        guard independent,enabled,adaptiveEnabled,let id=recordingID,id==matchingID,
+              let live=analyzer.recordingSnapshot(),live.sections.count != lastSections else {return}
+        lastSections=live.sections.count
+        let saved=recordings.match(id,live)
+        let chosen=saved ?? live
+        let trusted=saved != nil || live.sections.count>=6
+        if !trusted {recordingLevel=0; recordingPeak=0}
+        if trusted {
+            recordingLevel=chosen.levelCut
+            recordingPeak=max(live.peakCut,chosen.peakCut)
+        }
+        let target: [Float]
+        if signature && (saved != nil || live.sections.count>=2) {
+            target=TonePreference.personal.apply(chosen)
+        } else {target=trusted ? chosen.cuts : AdaptiveReferences.zeros}
+        let note=String(format:"%d windows · %.1f LUFS · %.1f dBTP est. · stereo %.2f",lastSections,live.lufs,live.peak,live.correlation)
+        adaptiveNote=recordings.writable ? note : "Profile read-only · "+note
+        status=String(format:"Dynamics %.1f dB · crest %.1f dB · %d prior plays",live.spread,live.peak-live.lufs,saved?.plays ?? 0)
+        activity=saved != nil ? .remembered : trusted ? .fineTuning : .learning
+        if !temporarilyAdjusted && target != correction {
+            correction=target
+            fade(to:target,duration:3)
+        }
+    }
+    private var trackPlaying = false
     private var lastSpotifyActivity = Date.distantPast
     private var continuousTimer: Timer?
     private let spotify = SpotifyClient()
     private let defaults = UserDefaults.standard
     private var playlistIDToName: [String: String] = [:]
     private var lastPlaylistFetch = Date.distantPast
-    private var lastTrackURI = ""
     private var requestGeneration = 0
     private let memory = TrackMemory()
+    private let oldMemory = TrackMemory(legacy:true)
+    private var oldReferences = AdaptiveReferences.load(legacy:true)
     private var measuringID: String?               // the Spotify track the analyser is currently hearing
     private var measuringKey: String?              // its curve, once chosen
     private var currentTrackID: String?
     private var fadeTimer: Timer?
     private var spotifyObserver: NSObjectProtocol?
     private var pollTimer: Timer?
+    private var sourceTimer: Timer?
+    private var musicObserver: NSObjectProtocol?
+    @Published var musicStatus = "Music — waiting for playback"
+    @Published private(set) var musicCover: NSImage?
+    private var musicEpoch = 0
+    private var musicBusy = false
+    private var nextRead = Date.distantPast
+    private var musicGenre = ""
+    private var musicPlaylist:String?
+    var isMusic: Bool { candidate?.id.hasPrefix("applemusic:") == true }
+
+    private func acceptMusic(_ song: MusicTrack) {
+        guard enabled else { return }
+        if candidate?.id != song.id {
+            leaveTrack(discard: candidate != nil && !isMusic, restore:false)
+            musicGenre = song.genre
+            candidate = (song.id,song.artist,song.title)
+            candidateTime = Date()
+        }
+        let originalPlaylist = musicPlaylist
+        if let playlist = song.playlist {
+            musicPlaylist = playlist
+            if !playlistNames.contains(playlist) { playlistNames.append(playlist) }
+        }
+        if musicGenre.isEmpty { musicGenre = song.genre }
+        if originalPlaylist != musicPlaylist && currentTrackID == song.id { refreshNow() }
+        if let data = song.artwork, let image = NSImage(data:data), image.isValid {
+            musicCover = image
+            coverStatus = "Loaded from Music"
+        }
+        musicStatus = musicCover == nil ? "Music — metadata only" : "Music — local artwork"
+        checkSource()
+    }
+
+    #if PUBLIC_RELEASE
+    private static let defaultMusic=false
+    #else
+    private static let defaultMusic=true
+    #endif
+    @Published var musicDetails=UserDefaults.standard.object(forKey:"sm164_music") as? Bool ?? GenreRouter.defaultMusic {
+        didSet {
+            defaults.set(musicDetails,forKey:"sm164_music")
+            musicEpoch+=1
+            if musicDetails {readMusic(force:true)}
+            else {musicStatus="Music · notifications only";musicCover=nil}
+        }
+    }
+    private func readMusic(force:Bool = false) {
+        guard musicDetails else {return}
+        guard enabled, !musicBusy, inputDevice() != nil, force || Date() >= nextRead,
+              let pid = NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.Music").first?.processIdentifier else { return }
+        if !force && !isMusic && !LocalPlayback.output(on:inputDevice(),music:true) { return }
+        musicBusy = true
+        nextRead = Date().addingTimeInterval(6)
+        let epoch = musicEpoch
+        let cover = force || musicCover == nil
+        DispatchQueue.global(qos:.utility).async {
+            let result = Result { try MusicReader.read(pid,cover:cover) }
+            DispatchQueue.main.async {
+                self.musicBusy = false
+                guard self.enabled, self.musicEpoch == epoch else { self.nextRead = .distantPast; return }
+                switch result {
+                case .success(let song?):
+                    if LocalPlayback.output(on:self.inputDevice(),music:true) { self.acceptMusic(song) }
+                case .success(nil):
+                    if self.isMusic { self.leaveTrack() }
+                case .failure(let error):
+                    let denied = (error as NSError).code == -1743
+                    self.musicStatus = denied ? "Music — allow Automation in System Settings" : "Music — using notifications"
+                    self.nextRead = Date().addingTimeInterval(denied ? 300 : 12)
+                }
+            }
+        }
+    }
+    private var candidate: (id:String, artist:String, title:String)?
+    private var candidateTime = Date.distantPast
+    private var polling = false
+    var inputDevice: () -> UInt32? = { nil }
+    @Published var coverStatus = "Waiting for address"
 
     private enum Keys {
         static let enabled = "genre_enabled"
@@ -133,15 +351,24 @@ final class GenreRouter: ObservableObject {
         self.analyzer = analyzer
 
         // Property observers don't fire during init, so these just load.
+        #if PUBLIC_RELEASE
+        enabled=defaults.object(forKey:Keys.enabled) as? Bool ?? true
+        localOnly=true
+        independent=true
+        musicStatus=musicDetails ? "Music · waiting for playback":"Music · notifications only"
+        #else
         enabled = defaults.bool(forKey: Keys.enabled)
+        #endif
         eqModel.pauseSaving = enabled
         adaptiveEnabled = defaults.object(forKey: Keys.adaptive) as? Bool ?? true
         analyzer.isActive = enabled && adaptiveEnabled
+        #if !PUBLIC_RELEASE
         clientID = defaults.string(forKey: Keys.clientID) ?? ""
         listenBrainzToken = Keychain.read("listenbrainz_token") ?? ""
         discogsToken = Keychain.read("discogs_token") ?? ""
         spotify.clientID = clientID
         isConnected = spotify.hasRefreshToken
+        #endif
 
         mapping = Self.loadJSON([String: String].self, key: Keys.mapping)
             ?? Dictionary(uniqueKeysWithValues: PlaylistRule.defaults.map { ($0.name.lowercased(), $0.rule) })
@@ -151,6 +378,7 @@ final class GenreRouter: ObservableObject {
         playlistNames = PlaylistRule.defaults.map { $0.name }
 
         // Spotify's desktop app announces every play/pause/track change.
+        #if !PUBLIC_RELEASE
         spotifyObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.spotify.client.PlaybackStateChanged"),
             object: nil,
@@ -159,7 +387,21 @@ final class GenreRouter: ObservableObject {
             self?.handleSpotifyNotification(note)
         }
 
-        // Backup in case a track-change announcement is missed.
+        #endif
+        musicObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.Music.playerInfo"), object:nil, queue:.main
+        ) { [weak self] note in
+            guard let self, let state = note.userInfo?["Player State"] as? String else { return }
+            guard self.enabled else { return }
+            self.musicEpoch += 1
+            if state == "Playing" {
+                if let song = MusicTrack(note.userInfo ?? [:]) { self.acceptMusic(song) }
+                self.readMusic(force:true)
+            } else if self.isMusic { self.leaveTrack() }
+        }
+        let monitor = Timer(timeInterval: 1, repeats:true) { [weak self] _ in self?.checkSource(); self?.ambientTick(); self?.recordingTick(); self?.readMusic() }
+        RunLoop.main.add(monitor, forMode:.common)
+        sourceTimer = monitor
         let poll = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
             self?.pollForTrackChange()
         }
@@ -175,7 +417,8 @@ final class GenreRouter: ObservableObject {
         updateLearnedSummary()
 
         if enabled {
-            status = "Waiting for Spotify…"
+            if independent {eqModel.applyAutomatic(AdaptiveReferences.zeros)}
+            status = "Waiting for local playback…"
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 self?.loadPlaylists(force: true)
                 self?.refreshNow()
@@ -184,6 +427,8 @@ final class GenreRouter: ObservableObject {
     }
 
     deinit {
+        sourceTimer?.invalidate()
+        if let musicObserver { DistributedNotificationCenter.default().removeObserver(musicObserver) }
         pollTimer?.invalidate()
         continuousTimer?.invalidate()
         if let observer = spotifyObserver {
@@ -195,8 +440,12 @@ final class GenreRouter: ObservableObject {
 
     func connectOrDisconnect() {
         if isConnected {
-            spotify.disconnect()
+            guard spotify.disconnect() else { lastError = "Could not remove the Spotify credential"; return }
             isConnected = false
+            if !isMusic { leaveTrack() }
+            playlistIDToName.removeAll()
+            playlistNames = PlaylistRule.defaults.map { $0.name }
+            spotifyProblem = nil
             status = enabled ? "Spotify disconnected — using genre tags only" : "Off"
             return
         }
@@ -221,15 +470,16 @@ final class GenreRouter: ObservableObject {
     }
 
     func loadPlaylists(force: Bool = false) {
-        guard isConnected else { return }
+        guard isConnected, !localOnly else { return }
         guard force || Date().timeIntervalSince(lastPlaylistFetch) > 60 else { return }
         lastPlaylistFetch = Date()
         Task {
             do {
                 let lists = try await spotify.myPlaylists()
                 await MainActor.run {
+                    guard self.isConnected else { return }
                     self.playlistIDToName = lists
-                    var names = Set(lists.values)
+                    var names = Set(lists.values).union(self.playlistNames.filter { $0.hasPrefix("Music · ") })
                     // Keep your configured playlists visible even if not returned.
                     for entry in PlaylistRule.defaults { names.insert(entry.name) }
                     self.playlistNames = names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -244,72 +494,138 @@ final class GenreRouter: ObservableObject {
 
     private func handleSpotifyNotification(_ note: Notification) {
         guard enabled else { return }
+        if isMusic {
+            guard note.userInfo?["Player State"] as? String == "Playing",
+                  LocalPlayback.output(on:inputDevice(),music:false) else { return }
+        }
         let info = note.userInfo ?? [:]
-        let state = info["Player State"] as? String ?? ""
-        let trackURI = info["Track ID"] as? String ?? ""
-        spotifyPlaying = (state == "Playing")
+        guard let state = info["Player State"] as? String else { return }
+        guard state == "Playing" else { if candidate != nil { leaveTrack() }; return }
+        guard let uri = info["Track ID"] as? String, uri.hasPrefix("spotify:track:") else {
+            leaveTrack(); return
+        }
+        let id = String(uri.dropFirst("spotify:track:".count))
+        guard id.count == 22, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            leaveTrack(); return
+        }
+        if currentTrackID != id {
+            // Finalise the old track, but avoid a second audible fade via flat EQ.
+            leaveTrack(restore:false)
+        }
+        candidate = (id, info["Artist"] as? String ?? "", info["Name"] as? String ?? "")
+        candidateTime = Date()
+        checkSource()
+    }
+
+    private func checkSource() {
+        guard enabled, let local = candidate else { return }
+        guard LocalPlayback.output(on:inputDevice(),music:isMusic) else {
+            if trackPlaying || Date().timeIntervalSince(candidateTime) > 4 {
+                leaveTrack(discard:true)
+            } else if adaptiveKey != "browser" {
+                setBase(eqModel.baseline, key:"browser", perTrack:false)
+            }
+            return
+        }
+        guard !trackPlaying || currentTrackID != local.id else { return }
+        trackPlaying = true
         lastSpotifyActivity = Date()
-        // Don't let other audio (a video while Spotify is paused) into this track's measurement.
-        if measuringID != nil { analyzer.isActive = spotifyPlaying && adaptiveEnabled }
-        guard state == "Playing", !trackURI.isEmpty, trackURI != lastTrackURI else { return }
-        lastTrackURI = trackURI
-        let trackID = trackURI.components(separatedBy: ":").last ?? trackURI
-        let artist = info["Artist"] as? String ?? ""
-        let title = info["Name"] as? String ?? ""
-        evaluate(trackID: trackID, artist: artist, title: title)
+        evaluate(trackID:local.id, artist:local.artist, title:local.title)
+    }
+
+    private func leaveTrack(discard: Bool = false, restore: Bool = true) {
+        if ambient {ambient=false;analyzer.captureRecording(false)}
+        musicEpoch += 1
+        musicCover = nil
+        musicGenre = ""
+        musicPlaylist = nil
+        candidate = nil
+        requestGeneration += 1
+        adaptiveGeneration += 1
+        finishRecording(discard:discard)
+        if discard { measuringID = nil; measuringKey = nil } else { finishMeasuring() }
+        trackPlaying = false
+        lastSpotifyActivity = .distantPast
+        currentTrackID = nil
+        track = nil
+        activeCurve = nil
+        matchSource = nil
+        analyzer.reset()
+        updateAnalyzerActive()
+        if enabled && restore {
+            status = "Normal curve — system audio"
+            setBase(eqModel.baseline, key:"browser", perTrack:false)
+            adaptiveNote = adaptiveEnabled ? "Adaptive: listening…" : ""
+        }
+    }
+
+    func outputChanged() {
+        fadeTimer?.invalidate()
+        guard enabled else { return }
+        if let local = candidate, trackPlaying {
+            finishRecording()
+            adaptiveGeneration += 1
+            analyzer.reset()
+            evaluate(trackID: local.id, artist:local.artist, title:local.title)
+        } else {
+            setBase(eqModel.baseline, key:"browser", perTrack:false)
+        }
+    }
+
+    func shutdown() {
+        requestGeneration += 1
+        adaptiveGeneration += 1
+        fadeTimer?.invalidate()
+        analyzer.isActive = false
+        finishRecording()
+        if trackPlaying { finishMeasuring() }
+        for key in Array(pendingTokens.keys) { commitCredential(key) }
+        memory.flush()
     }
 
     private func pollForTrackChange() {
-        guard enabled, isConnected else { return }
-        Task {
-            let playing: SpotifyNowPlaying?
+        guard enabled, !localOnly, isConnected, !isMusic, !polling else { return }
+        polling = true
+        let generation = requestGeneration
+        Task { @MainActor in
+            defer { self.polling = false }
             do {
-                playing = try await spotify.currentlyPlaying()
-                await MainActor.run { self.spotifyProblem = nil }
+                let now = try await self.spotify.currentlyPlaying()
+                guard self.enabled, self.isConnected, generation == self.requestGeneration else { return }
+                self.spotifyProblem = nil
+                if self.independent,self.currentTrackID==nil,self.candidate==nil,let now,now.isPlaying,
+                   LocalPlayback.output(on:self.inputDevice(),music:false) {
+                    self.candidate=(now.trackID,now.artistName,now.trackName)
+                    self.candidateTime=Date()
+                    self.checkSource()
+                }
+                guard !self.isMusic, let id = self.currentTrackID else { return }
+                guard let now, now.isPlaying, now.trackID == id else {
+                    if Date().timeIntervalSince(self.lastSpotifyActivity) > 4 { self.leaveTrack(discard:true) }
+                    return
+                }
+                self.setArtwork(now.artworkURL, trackID:id)
             } catch {
-                let message = error.localizedDescription
-                await MainActor.run { self.spotifyProblem = message }
-                return
-            }
-            guard let now = playing, now.isPlaying else { return }
-            let uri = "spotify:track:\(now.trackID)"
-            await MainActor.run {
-                self.spotifyPlaying = true
-                self.lastSpotifyActivity = Date()
-                self.updateAnalyzerActive()
-                self.setArtwork(now.artworkURL, trackID: now.trackID)
-                guard uri != self.lastTrackURI else { return }
-                self.lastTrackURI = uri
-                self.evaluate(trackID: now.trackID, artist: now.artistName, title: now.trackName)
+                if self.isConnected { self.spotifyProblem = error.localizedDescription }
             }
         }
     }
 
-    /// Re-check what's playing now (used when turning on, or after connecting).
     func refreshNow() {
         guard enabled else { return }
-        guard isConnected else {
-            status = "Waiting for next track…"
-            return
-        }
-        Task {
-            guard let now = try? await spotify.currentlyPlaying(), now.isPlaying else {
-                await MainActor.run { self.status = "Waiting for Spotify to play…" }
-                return
-            }
-            await MainActor.run {
-                self.spotifyPlaying = true
-                self.lastSpotifyActivity = Date()
-                self.lastTrackURI = "spotify:track:\(now.trackID)"
-                self.evaluate(trackID: now.trackID, artist: now.artistName, title: now.trackName)
-            }
+        if let local = candidate, trackPlaying {
+            evaluate(trackID:local.id, artist:local.artist, title:local.title)
+        } else {
+            status = "Waiting for local playback"
+            checkSource()
         }
     }
 
     private func evaluate(trackID: String, artist: String, title: String) {
         requestGeneration += 1
         let generation = requestGeneration
-        if trackID != measuringID {
+        if !independent { fadeTimer?.invalidate() }
+        if !independent && trackID != measuringID {
             // Save what was heard of the last track, and start listening to this one from its
             // first second, without waiting for the genre lookup.
             finishMeasuring()
@@ -320,16 +636,27 @@ final class GenreRouter: ObservableObject {
         }
         currentTrackID = trackID
         if track?.id != trackID {
+            coverStatus = "Looking up artwork"
             track = TrackDisplay(id: trackID, title: title, artist: artist, artworkURL: nil)
-            // Cover from the public lookup, so artwork doesn't depend on the sign-in.
+            if isMusic {
+                coverStatus = musicCover == nil ? "Waiting for Music artwork" : "Loaded from Music"
+            } else if !localOnly {
             Task {
                 let cover = await SpotifyClient.publicCover(trackID: trackID)
-                await MainActor.run { self.setArtwork(cover, trackID: trackID) }
+                await MainActor.run {
+                    self.setArtwork(cover, trackID:trackID)
+                    if self.track?.id == trackID, self.track?.artworkURL == nil { self.coverStatus = "No address found" }
+                }
             }
         }
+        }
+        if independent { beginRecording(trackID); return }
         matchSource = nil
         activity = .identifying
-        let connected = isConnected
+        let connected = isConnected && !isMusic && !localOnly
+        let musicTag = musicGenre.lowercased()
+        let localPlaylist = musicPlaylist
+        let offline = localOnly
         let mappingSnapshot = mapping
         let fallbackSnapshot = fallbacks
         let lbToken = listenBrainzToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -337,11 +664,24 @@ final class GenreRouter: ObservableObject {
         status = "Checking \(artist)…"
 
         Task {
+            if let name = localPlaylist, let rule = mappingSnapshot[name.lowercased()], rule != PlaylistRule.byGenre {
+                await self.finish(generation:generation,curve:EQCurve(rawValue:rule),reason:name,source:"Music playlist")
+                return
+            }
+            if let match = GenreRules.curve(forTags:[musicTag]) {
+                await self.finish(generation:generation,curve:match.curve,reason:musicTag,source:"Apple Music")
+                return
+            }
+            if offline {
+                await self.finish(generation:generation,curve:nil,reason:"Local only")
+                return
+            }
             // 1. Which playlist is this playing from?
             var playlistID: String?
             if connected {
                 try? await Task.sleep(nanoseconds: 600_000_000)
                 for _ in 0..<3 {
+                    guard await MainActor.run(body: { self.isConnected && self.requestGeneration == generation }) else { return }
                     if let now = try? await self.spotify.currentlyPlaying(), now.trackID == trackID {
                         playlistID = now.playlistID
                         await MainActor.run { self.setArtwork(now.artworkURL, trackID: trackID) }
@@ -351,13 +691,14 @@ final class GenreRouter: ObservableObject {
                 }
             }
 
-            var playlistName: String?
+            guard await MainActor.run(body: { self.enabled && self.requestGeneration == generation }) else { return }
+            var playlistName: String? = localPlaylist
             if let id = playlistID {
                 playlistName = await self.playlistName(for: id)
             }
 
-            if let name = playlistName {
-                let rule = mappingSnapshot[name.lowercased()] ?? PlaylistRule.byGenre
+            if let name = playlistName, localPlaylist == nil {
+                let rule = mappingSnapshot["id:" + (playlistID ?? "")] ?? mappingSnapshot[name.lowercased()] ?? PlaylistRule.byGenre
                 if rule == PlaylistRule.ignore {
                     await self.finish(generation: generation, curve: nil, reason: name, source: "Playlist")
                     return
@@ -407,7 +748,7 @@ final class GenreRouter: ObservableObject {
                 }
                 if seenTags.isEmpty { seenTags = artistTags }
                 if let match = GenreRules.curve(forTags: artistTags) {
-                    await self.finish(generation: generation, curve: match.curve, reason: "\(artist) · \(match.tag)", source: "Genre")
+                    await self.finish(generation: generation, curve: match.curve, reason: "\(artist) · \(match.tag)", source: "Artist")
                     return
                 }
             }
@@ -415,7 +756,7 @@ final class GenreRouter: ObservableObject {
             // 3. Nothing matched: use the playlist's fallback curve if it has one.
             let shown = seenTags.prefix(4).joined(separator: ", ")
             if let name = playlistName,
-               let raw = fallbackSnapshot[name.lowercased()],
+               let raw = fallbackSnapshot["id:" + (playlistID ?? "")] ?? fallbackSnapshot[name.lowercased()],
                let curve = EQCurve(rawValue: raw) {
                 let why = shown.isEmpty ? "no tags for \(artist)" : "no match (\(shown))"
                 await self.finish(generation: generation, curve: curve, reason: "\(name) fallback · \(why)", source: "Playlist fallback")
@@ -431,7 +772,7 @@ final class GenreRouter: ObservableObject {
         if let cached { return cached }
         // Unknown playlist: refresh the list once and try again.
         if let lists = try? await spotify.myPlaylists() {
-            await MainActor.run { self.playlistIDToName = lists }
+            await MainActor.run { if self.isConnected { self.playlistIDToName = lists } }
             return lists[id]
         }
         return nil
@@ -444,7 +785,15 @@ final class GenreRouter: ObservableObject {
             if let curve {
                 self.activeCurve = curve
                 self.status = "\(curve.title) — \(reason)"
-                self.setBase(self.gains(for: curve), key: curve.rawValue, perTrack: true)
+                let confidence:Float = source == "Artist" ? 0.55 : source == "Playlist fallback" ? 0.75 : 1
+                let baseline = self.eqModel.baseline
+                var target = zip(baseline,self.gains(for:curve)).map { $0 + ($1-$0)*confidence }
+                let name = self.eqModel.currentDeviceName?.lowercased() ?? ""
+                if name.contains("lg ultrafine"), confidence == 1, [.house,.deepHouse,.darkRnB].contains(curve),
+                   self.gains(for:curve) == curve.defaultGains {
+                    target[1] = min(12,target[1]+0.5)
+                }
+                self.setBase(target, key:curve.rawValue, perTrack:true)
             } else {
                 self.returnToDefault(reason: reason)
             }
@@ -456,7 +805,7 @@ final class GenreRouter: ObservableObject {
     private func returnToDefault(reason: String) {
         activeCurve = nil
         status = enabled ? "Normal curve — \(reason)" : "Off"
-        let gains = deviceDefaultGains() ?? zip(eqModel.bands, correction).map { $0 - $1 }
+        let gains = eqModel.baseline
         setBase(gains, key: "default", perTrack: enabled)
         if !enabled { adaptiveNote = "" }
     }
@@ -469,6 +818,7 @@ final class GenreRouter: ObservableObject {
 
     /// New base curve for a new track: drop the old correction, then measure this track.
     private func setBase(_ gains: [Float], key: String, perTrack: Bool) {
+        let gains = independent && enabled ? AdaptiveReferences.zeros : gains
         baseGains = gains
         adaptiveKey = key
         correction = AdaptiveReferences.zeros
@@ -478,7 +828,7 @@ final class GenreRouter: ObservableObject {
             guard let self, self.activity == .matching else { return }
             self.activity = .curveApplied
         }
-        guard perTrack, enabled, adaptiveEnabled else {
+        guard !independent,perTrack, enabled, adaptiveEnabled else {
             if !adaptiveEnabled { adaptiveNote = "" }
             return
         }
@@ -498,10 +848,20 @@ final class GenreRouter: ObservableObject {
             return
         }
         // Saved by v10, no full fingerprint yet: use its saved EQ and measure quietly.
-        if let id, let saved = memory.correction(trackID: id, key: key) {
+        if let id, let saved = memory.correction(trackID: id, key: key), EQModel.valid(saved) {
             let note = AdaptiveReferences.describe(saved).replacingOccurrences(of: "Adaptive:", with: "Adaptive (remembered):")
             applyCorrection(saved, base: gains, note: note, duration: 2.0, then: .remembered)
             return
+        }
+        // Only compare legacy fingerprints against the matching legacy reference.
+        if let id, !defaults.bool(forKey:"sm_ignore_legacy") {
+            var old = oldMemory.correction(trackID:id,key:key)
+            if let fp = oldMemory.fingerprint(trackID:id), fp.isComplete, oldReferences.hasReference(for:key) {
+                old = oldReferences.correction(for:fp.levels,key:key,learn:false).correction
+            }
+            if let old, EQModel.valid(old) {
+                applyCorrection(old,base:gains,note:"Adaptive: prior library",duration:2,then:.remembered)
+            }
         }
         adaptiveNote = "Adaptive: listening…"
         scheduleCheckpoint(generation: adaptiveGeneration, key: key, after: 12, trackStart: Date())
@@ -552,7 +912,10 @@ final class GenreRouter: ObservableObject {
                   let base = self.baseGains else { return }
             let elapsed = Date().timeIntervalSince(trackStart)
             guard elapsed < 20 * 60 else { return }          // long mixes: stop after 20 minutes
-            self.scheduleCheckpoint(generation: generation, key: key, after: 30, trackStart: trackStart)
+            let heard = Double(self.analyzer.snapshot().frames) / 6
+            let wait = heard < 12 ? max(1,12-heard) : (heard < 75 ? min(30,max(1,75-heard)) : 30)
+            self.scheduleCheckpoint(generation:generation,key:key,after:wait,trackStart:trackStart)
+            guard heard >= 12 else { return }
 
             // Need ~7 s of actual (non-silent) audio before judging anything.
             let snapshot = self.analyzer.snapshot()
@@ -564,7 +927,7 @@ final class GenreRouter: ObservableObject {
             var target = result.correction
             var note = result.note
             let electronic: Set<String> = [EQCurve.house.rawValue, EQCurve.deepHouse.rawValue, EQCurve.bassMusic.rawValue]
-            if electronic.contains(key), elapsed < 75, self.references.hasReference(for: key) {
+            if electronic.contains(key), heard < 75, self.references.hasReference(for: key) {
                 for band in 0..<3 { target[band] = min(0, target[band]) }
                 note = AdaptiveReferences.describe(target)
             }
@@ -592,21 +955,11 @@ final class GenreRouter: ObservableObject {
     /// Non-Spotify audio has no track changes to hook into, so re-measure every 20 s
     /// and only move the EQ when the sound has clearly changed (≥1 dB in some band).
     private func continuousTick() {
+        guard !independent else {return}
         guard enabled, adaptiveEnabled else { return }
-        guard !spotifyPlaying, Date().timeIntervalSince(lastSpotifyActivity) > 20 else { return }
-
+        guard !trackPlaying, candidate == nil else { return }
         if adaptiveKey != "browser" || baseGains == nil {
-            finishMeasuring()
-            updateAnalyzerActive()
-            activeCurve = nil
-            currentTrackID = nil
-            track = nil
-            matchSource = nil
-            status = "Normal curve — not playing from Spotify"
-            lastTrackURI = ""      // so resuming Spotify re-applies the right curve
-            setBase(deviceDefaultGains() ?? eqModel.bands, key: "browser", perTrack: false)
-            analyzer.reset()
-            adaptiveNote = "Adaptive: listening…"
+            leaveTrack()
             return
         }
 
@@ -625,9 +978,10 @@ final class GenreRouter: ObservableObject {
     }
 
     private func updateLearnedSummary() {
+        let legacy = defaults.bool(forKey:"sm_ignore_legacy") ? 0 : oldReferences.totalTracks
         let total = references.totalTracks
         guard total > 0 else {
-            learnedSummary = "Nothing learned yet. It needs \(AdaptiveReferences.minTracks) tracks to start."
+            learnedSummary = legacy > 0 ? "Prior library: \(legacy) tracks · stereo learning starts after 5 new measurements." : "Nothing learned yet. It needs \(AdaptiveReferences.minTracks) tracks to start."
             return
         }
         let perCurve = EQCurve.allCases.compactMap { curve -> String? in
@@ -638,8 +992,20 @@ final class GenreRouter: ObservableObject {
             + " · \(memory.count) tracks remembered"
     }
 
+    func confirmReset(learning:Bool) {
+        let alert = NSAlert()
+        alert.messageText = learning ? "Reset adaptive learning?" : "Restore factory curves?"
+        alert.informativeText = learning ? "Clears v14 corrections and ignores prior references. Stored fingerprints remain." : "Replaces all customised genre curves."
+        alert.addButton(withTitle:"Cancel")
+        alert.addButton(withTitle:"Reset")
+        if alert.runModal() == .alertSecondButtonReturn {
+            if learning { resetLearning() } else { resetCurves() }
+        }
+    }
+
     func resetLearning() {
         finishMeasuring()
+        defaults.set(true,forKey:"sm_ignore_legacy")
         references.reset()
         memory.clearLearning()
         updateLearnedSummary()
@@ -647,15 +1013,9 @@ final class GenreRouter: ObservableObject {
     }
 
     /// Your normal curve = the profile saved for the current output (e.g. LG ULTRAFINE).
-    private func deviceDefaultGains() -> [Float]? {
-        guard let uid = eqModel.currentDeviceUID,
-              let profile = DeviceProfileManager.shared.profile(for: uid) else { return nil }
-        return profile.eqBands.map { Float($0) }
-    }
-
     func gains(for curve: EQCurve) -> [Float] {
         let stored = curves[curve.rawValue] ?? curve.defaultGains
-        return stored.count == 10 ? stored : curve.defaultGains
+        return EQModel.valid(stored) ? stored : curve.defaultGains
     }
 
     /// Glides the sliders to the new curve over ~1.2s so there's no click or jump.
@@ -677,11 +1037,12 @@ final class GenreRouter: ObservableObject {
             return
         }
 
-        let steps = 24
+        let steps = max(24,Int(duration*30))
         var step = 0
         let timer = Timer(timeInterval: duration / Double(steps), repeats: true) { [weak self] timer in
             step += 1
-            let fraction = Float(step) / Float(steps)
+            let t = min(1,Float(step) / Float(steps))
+            let fraction = t*t*(3-2*t)
             let bands = zip(start, target).map { $0 + ($1 - $0) * fraction }
             self?.eqModel.applyAutomatic(bands)
             if step >= steps {
@@ -715,17 +1076,23 @@ final class GenreRouter: ObservableObject {
     }
 
     private func setArtwork(_ url: URL?, trackID: String) {
-        // First address wins, so the same cover doesn't fade in twice.
-        guard let url, track?.id == trackID, track?.artworkURL == nil else { return }
-        track?.artworkURL = url
+        guard let url, url.scheme == "https", track?.id == trackID else { return }
+        if track?.artworkURL == nil {
+            track?.artworkURL = url
+            coverStatus = "Address found"
+        } else if track?.artworkURL != url { track?.alternateURL = url }
     }
 
+    private func playlistKey(_ name:String) -> String {
+        let ids = playlistIDToName.filter { $0.value == name }.keys
+        return ids.count == 1 ? "id:" + ids.first! : name.lowercased()
+    }
     func rule(forPlaylist name: String) -> String {
-        mapping[name.lowercased()] ?? PlaylistRule.byGenre
+        mapping[playlistKey(name)] ?? mapping[name.lowercased()] ?? PlaylistRule.byGenre
     }
 
     func setRule(_ rule: String, forPlaylist name: String) {
-        mapping[name.lowercased()] = rule
+        mapping[playlistKey(name)] = rule
         Self.saveJSON(mapping, key: Keys.mapping)
         refreshNow()
     }
@@ -739,12 +1106,12 @@ final class GenreRouter: ObservableObject {
 
     func fallbackBinding(for name: String) -> Binding<String> {
         Binding(
-            get: { self.fallbacks[name.lowercased()] ?? PlaylistRule.ignore },
+            get: { self.fallbacks[self.playlistKey(name)] ?? self.fallbacks[name.lowercased()] ?? PlaylistRule.ignore },
             set: { value in
                 if value == PlaylistRule.ignore {
-                    self.fallbacks.removeValue(forKey: name.lowercased())
+                    self.fallbacks[self.playlistKey(name)] = PlaylistRule.ignore
                 } else {
-                    self.fallbacks[name.lowercased()] = value
+                    self.fallbacks[self.playlistKey(name)] = value
                 }
                 Self.saveJSON(self.fallbacks, key: Keys.fallbacks)
                 self.refreshNow()

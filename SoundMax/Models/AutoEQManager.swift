@@ -262,7 +262,7 @@ class AutoEQManager: ObservableObject {
                 }
 
                 // Check for 404
-                if content.contains("404") || content.contains("Not Found") {
+                if (response as? HTTPURLResponse)?.statusCode != 200 {
                     self?.errorMessage = "EQ data not found for this headphone"
                     completion(.failure(AutoEQError.notFound))
                     return

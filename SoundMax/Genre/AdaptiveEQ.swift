@@ -16,7 +16,7 @@ struct AdaptiveReferences: Codable {
     static let minTracks = 5                 // tracks needed before a reference is trusted
     static let strength: Float = 0.5         // correct half the difference, keep the record's character
     static let globalKey = "all"
-    private static let storageKey = "adaptive_references"
+    private static let storageKey = "adaptive_references_v14"
     private static let labels = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
 
     // Per-band limits (dB). Little extra boost at 32 Hz because the MR4 can't play much there.
@@ -27,8 +27,8 @@ struct AdaptiveReferences: Codable {
 
     // MARK: - Persistence
 
-    static func load() -> AdaptiveReferences {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+    static func load(legacy:Bool = false) -> AdaptiveReferences {
+        guard let data = UserDefaults.standard.data(forKey: legacy ? "adaptive_references" : storageKey),
               let refs = try? JSONDecoder().decode(AdaptiveReferences.self, from: data) else {
             return AdaptiveReferences()
         }
@@ -72,16 +72,21 @@ struct AdaptiveReferences: Codable {
         let track = Self.relative(measured)
 
         var reference: Entry?
-        if let entry = entries[key], entry.count >= Self.minTracks {
+        if let entry = entries[key], entry.count >= Self.minTracks, entry.levels.count == 10 {
             reference = entry
-        } else if let global = entries[Self.globalKey], global.count >= Self.minTracks {
+        } else if let global = entries[Self.globalKey], global.count >= Self.minTracks, global.levels.count == 10 {
             reference = global
         }
 
         var result = Self.zeros
         let note: String
         if let reference {
-            let raw = zip(reference.levels, track).map { ($0 - $1) * Self.strength }
+            let local = key != Self.globalKey && count(for:key) >= Self.minTracks
+            let confidence = min(1,Float(reference.count)/20) * (local ? 1 : 0.5)
+            let raw = zip(reference.levels, track).map { normal, measured -> Float in
+                let delta = normal - measured
+                return max(0,abs(delta)-1) * (delta < 0 ? -1 : 1) * Self.strength * confidence
+            }
             // Smooth across neighbouring bands so the correction is a gentle shape, not spikes.
             for i in 0..<10 {
                 let left = raw[max(0, i - 1)]
@@ -107,8 +112,9 @@ struct AdaptiveReferences: Codable {
     private mutating func add(_ track: [Float], to key: String) {
         var entry = entries[key] ?? Entry(levels: track, count: 0)
         // Running average for the first 20 tracks, then a slow moving average (keeps adapting).
+        guard entry.levels.count == 10, entry.count >= 0, entry.count < Int.max else { return }
         let alpha = max(1 / Float(entry.count + 1), 0.05)
-        entry.levels = zip(entry.levels, track).map { $0 + ($1 - $0) * alpha }
+        entry.levels = zip(entry.levels, track).map { $0 + min(8,max(-8,$1 - $0)) * alpha }
         entry.count += 1
         entries[key] = entry
     }

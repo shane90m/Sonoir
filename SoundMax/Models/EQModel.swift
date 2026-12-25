@@ -2,9 +2,35 @@ import SwiftUI
 import Combine
 
 class EQModel: ObservableObject {
-    @Published var bands: [Float] = Array(repeating: 0, count: 10)
-    @Published var isEnabled: Bool = true
-    @Published var volume: Float = 1.0
+    @Published var bands: [Float] = Array(repeating: 0, count: 10) {
+        didSet {
+            guard ready, !pauseSaving, !isLoadingProfile, !automatic, Self.valid(bands) else { return }
+            baseline = bands
+            saveSettings()
+            autoSaveToDeviceProfile()
+        }
+    }
+    @Published var isEnabled: Bool = true {
+        didSet {
+            guard ready, !isLoadingProfile else { return }
+            UserDefaults.standard.set(isEnabled, forKey:"eq_enabled")
+            autoSaveToDeviceProfile()
+        }
+    }
+    @Published var volume: Float = 1.0 {
+        didSet {
+            guard ready, !isLoadingProfile, let uid = currentDeviceUID else { return }
+            UserDefaults.standard.set(volume, forKey: "sm_volume_" + uid)
+            autoSaveToDeviceProfile()
+        }
+    }
+    private(set) var baseline = [Float](repeating:0, count:10)
+    private var ready = false
+    private var automatic = false
+    var deviceChanged: (() -> Void)?
+    static func valid(_ values: [Float]) -> Bool {
+        values.count == 10 && values.allSatisfy { $0.isFinite && abs($0) <= 12 }
+    }
     @Published var selectedBuiltInPreset: BuiltInPreset? = .flat
     @Published var selectedCustomPreset: CustomPreset? = nil
 
@@ -16,65 +42,52 @@ class EQModel: ObservableObject {
 
     static let frequencyLabels = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
 
-    private var cancellables = Set<AnyCancellable>()
     private let profileManager = DeviceProfileManager.shared
     private var isLoadingProfile = false
-    // Auto EQ changes shouldn't overwrite your saved settings or device profile.
-    private var suppressSavesUntil = Date.distantPast
     /// True while Auto EQ is on: slider changes are temporary and don't touch your normal curve.
     var pauseSaving = false
 
     /// Used by Auto EQ: moves the sliders without saving them as your normal curve.
     func applyAutomatic(_ newBands: [Float]) {
-        suppressSavesUntil = Date().addingTimeInterval(1.0)
+        guard Self.valid(newBands) else { return }
+        automatic = true
         bands = newBands
+        automatic = false
     }
 
     init() {
         loadSettings()
-
-        $bands
-            .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.saveSettings()
-                self?.autoSaveToDeviceProfile()
-            }
-            .store(in: &cancellables)
-
-        $isEnabled
-            .sink { [weak self] _ in
-                self?.saveSettings()
-                self?.autoSaveToDeviceProfile()
-            }
-            .store(in: &cancellables)
-
-        $volume
-            .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.autoSaveToDeviceProfile()
-            }
-            .store(in: &cancellables)
+        baseline = bands
+        ready = true
     }
 
     // MARK: - Device Profile Management
 
     func onDeviceChanged(deviceUID: String, deviceName: String) {
+        isLoadingProfile = true
         currentDeviceUID = deviceUID
         currentDeviceName = deviceName
-
-        // Load profile for this device if it exists
-        if let profile = profileManager.profile(for: deviceUID) {
-            loadFromProfile(profile)
+        if let profile = profileManager.profile(for: deviceUID), Self.valid(profile.eqBands.map(Float.init)) {
+            bands = profile.eqBands.map(Float.init)
+            volume = min(1,max(0,profile.volume))
+            isEnabled = profile.isEQEnabled
             hasDeviceProfile = true
         } else {
+            bands = AdaptiveReferences.zeros
+            loadSettings()
+            volume = (UserDefaults.standard.object(forKey:"sm_volume_" + deviceUID) as? Float) ?? 1
             hasDeviceProfile = false
         }
+        clearPresetSelection()
+        baseline = bands
+        isLoadingProfile = false
+        deviceChanged?()
     }
 
     func saveCurrentAsDeviceProfile() {
         guard let uid = currentDeviceUID, let name = currentDeviceName else { return }
 
-        let bandsAsDouble = bands.map { Double($0) }
+        let bandsAsDouble = baseline.map(Double.init)
         profileManager.saveCurrentSettings(
             for: uid,
             deviceName: name,
@@ -91,25 +104,14 @@ class EQModel: ObservableObject {
         hasDeviceProfile = false
     }
 
-    private func loadFromProfile(_ profile: DeviceProfile) {
-        isLoadingProfile = true
-        bands = profile.eqBands.map { Float($0) }
-        volume = profile.volume
-        isEnabled = profile.isEQEnabled
-        clearPresetSelection()
-        isLoadingProfile = false
-    }
-
     private func autoSaveToDeviceProfile() {
-        guard Date() >= suppressSavesUntil,
-              !pauseSaving,
-              autoSaveEnabled,
+        guard autoSaveEnabled,
               !isLoadingProfile,
               hasDeviceProfile,
               let uid = currentDeviceUID,
               let name = currentDeviceName else { return }
 
-        let bandsAsDouble = bands.map { Double($0) }
+        let bandsAsDouble = baseline.map(Double.init)
         profileManager.saveCurrentSettings(
             for: uid,
             deviceName: name,
@@ -126,6 +128,7 @@ class EQModel: ObservableObject {
     }
 
     func applyCustomPreset(_ preset: CustomPreset) {
+        guard Self.valid(preset.values) else { return }
         selectedCustomPreset = preset
         selectedBuiltInPreset = nil
         bands = preset.values
@@ -141,7 +144,7 @@ class EQModel: ObservableObject {
     }
 
     private func saveSettings() {
-        guard Date() >= suppressSavesUntil, !pauseSaving else { return }
+        guard !pauseSaving else { return }
         UserDefaults.standard.set(bands, forKey: "eq_bands")
         UserDefaults.standard.set(isEnabled, forKey: "eq_enabled")
         if let preset = selectedBuiltInPreset {
@@ -154,7 +157,7 @@ class EQModel: ObservableObject {
     }
 
     private func loadSettings() {
-        if let savedBands = UserDefaults.standard.array(forKey: "eq_bands") as? [Float] {
+        if let savedBands = UserDefaults.standard.array(forKey: "eq_bands") as? [Float], Self.valid(savedBands) {
             bands = savedBands
         }
         isEnabled = UserDefaults.standard.object(forKey: "eq_enabled") as? Bool ?? true

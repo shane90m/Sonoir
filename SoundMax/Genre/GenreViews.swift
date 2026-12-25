@@ -5,24 +5,30 @@ struct GenreSettingsView: View {
     @EnvironmentObject var router: GenreRouter
     @EnvironmentObject var eqModel: EQModel
 
+    var learning=false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                spotifySection
+                if !learning {
+                Toggle("Local music lookups only", isOn:$router.localOnly)
+                Text("When off, song details may be sent to genre providers and Spotify. Audio stays on this Mac.").font(.caption)
+                spotifySection.disabled(router.localOnly)
                 Divider()
                 lastFMSection
                 Divider()
                 discogsSection
                 Divider()
+                } else {
                 adaptiveSection
                 Divider()
-                curvesSection
+                curvesSection.disabled(router.independent)
                 Divider()
-                playlistSection
+                playlistSection.disabled(router.independent)
+                }
             }
             .padding()
         }
-        .frame(width: 400, height: 560)
+        .frame(width: 400, height: 420)
     }
 
     private var spotifySection: some View {
@@ -82,16 +88,16 @@ struct GenreSettingsView: View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle("Adapt to each track", isOn: $router.adaptiveEnabled)
                 .font(.headline)
-            Text("Nudges the curve (±3 dB max) towards what's typical for that genre in your own listening. A new song is checked at 0:12 and every 30 s after; house, deep house and bass music only add bass after 1:15. Songs you've heard for over a minute or so start with their EQ already worked out, and each full play refines it. Chrome/YouTube audio is adjusted but never learned from.")
+            Text(router.independent ? "Independent mode uses only this recording. Genre and playlist rules are paused. Profiles are stored separately on this Mac." : "Nudges the curve (±3 dB max) towards what's typical for that genre in your own listening. A new song is checked at 0:12 and every 30 s after; house, deep house and bass music only add bass after 1:15. Songs you've heard for over a minute or so start with their EQ already worked out, and each full play refines it. Chrome/YouTube audio is adjusted but never learned from.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Text(router.learnedSummary)
+                Text(router.independent ? "Previous genre learning is preserved." : router.learnedSummary)
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button("Reset learning") { router.resetLearning() }
+                Button("Reset genre learning") { router.confirmReset(learning:true) }
                     .font(.caption)
             }
         }
@@ -109,7 +115,7 @@ struct GenreSettingsView: View {
                 Button("Load into sliders") { router.loadCurveIntoSliders() }
                 Button("Save sliders to curve") { router.saveSlidersToCurve() }
                 Spacer()
-                Button("Reset all") { router.resetCurves() }
+                Button("Reset all") { router.confirmReset(learning:false) }
             }
             .font(.caption)
             Text("To tweak a curve: load it, adjust the sliders, then save. While Auto EQ is on, slider changes don't touch your normal LG curve; turn Auto EQ off to edit that.")
@@ -155,7 +161,7 @@ struct GenreSettingsView: View {
                     }
                 }
             }
-            Text("Anything not from a playlist (albums, Liked Songs, radio) uses track genre.")
+            Text("Music playlists appear when Music reports their names. Unmatched songs use genre or the output baseline.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
         }
