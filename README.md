@@ -1,8 +1,8 @@
 # SoundMax+ for Mac
 
-**SoundMax+ adjusts the sound of your music, track by track.** I’m building it so you can press play and get a sound you love from your speakers or headphones without tweaking the EQ between songs.
+**SoundMax+ intelligently analyses each song and creates a bespoke EQ for it.** Press play and the sound is shaped for that track and your type of speakers or headphones, with no tweaking between songs.
 
-A little warmth can give an acoustic guitar more body. On a club track, that same boost might blur the kick and bass line. SoundMax+ listens to how the mix changes as the song builds. It takes your type of speakers or headphones into account and adjusts the balance where it can help. Sometimes it leaves the mix almost untouched.
+No single EQ setting suits every song. Extra bass can fill out a thin mix, but on a track that's already heavy it turns the low end to mud. SoundMax+ analyses the audio as the song plays and builds the EQ around what it hears. If a mix already sounds right, it barely touches it.
 
 The goal is **playback tuned to your taste**. This beta takes the first step by learning individual recordings. Learning which sound you personally prefer comes next.
 
