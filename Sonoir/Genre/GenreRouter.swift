@@ -49,8 +49,38 @@ final class GenreRouter: ObservableObject {
         }
     }
 
+    private var readingSavedToken=false
+    private static func consent(_ service:String)->String {
+        let build=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "development"
+        return "sonoir.restore."+build+"."+service
+    }
+    func restoreService(_ key:String) {
+        guard !localOnly, pendingTokens[key] == nil else {return}
+        lastError=nil
+        if key=="spotify" {
+            guard !isConnecting,!isConnected,spotify.restoreSession() else {
+                lastError="Could not open the saved Spotify sign-in."
+                return
+            }
+            isConnected=true
+            loadPlaylists(force:true)
+            refreshNow()
+        } else {
+            guard !independent, let token=Keychain.read(key), !token.isEmpty else {
+                lastError="No saved token was available or access was declined."
+                return
+            }
+            readingSavedToken=true
+            defer {readingSavedToken=false}
+            if key=="listenbrainz_token" {listenBrainzToken=token}
+            if key=="discogs_token" {discogsToken=token}
+        }
+        defaults.set(true,forKey:Self.consent(key))
+    }
+
     private var pendingTokens: [String:String] = [:]
     private func scheduleCredential(_ key:String, _ token:String) {
+        guard !readingSavedToken else {return}
         pendingTokens[key] = token
         DispatchQueue.main.asyncAfter(deadline:.now()+0.8) { [weak self] in
             guard self?.pendingTokens[key] == token else { return }
@@ -61,6 +91,7 @@ final class GenreRouter: ObservableObject {
     private func commitCredential(_ key:String) {
         guard let value = pendingTokens.removeValue(forKey:key) else { return }
         let success = value.isEmpty ? Keychain.delete(key) : Keychain.save(key,value)
+        if success {defaults.set(!value.isEmpty,forKey:Self.consent(key))}
         if !success { lastError = "Could not update the credential in Keychain." }
     }
 
@@ -136,12 +167,18 @@ final class GenreRouter: ObservableObject {
     @Published private(set) var independent = UserDefaults.standard.object(forKey:"sm16_independent") as? Bool ?? true
     let recordings=RecordingStore()
     @Published var signature=UserDefaults.standard.object(forKey:"sm163_tone") as? Bool ?? true {
-        didSet {defaults.set(signature,forKey:"sm163_tone");lastSections=0;recordingTick()}
+        didSet {defaults.set(signature,forKey:"sm163_tone");refreshTone()}
     }
     private var recordingID:String?
     private var lastSections=0
     private(set) var recordingLevel:Float=0
     private(set) var recordingPeak:Float=0
+    var subBassLimit:()->Float = {0}
+    func refreshTone() {
+        lastSections=0
+        recordingTick()
+        if ambient { ambientWindows=0; ambientTick() }
+    }
     var resetMix:()->Void = {}
     func switchMode() {
         if ambient {ambient=false;analyzer.captureRecording(false)}
@@ -184,8 +221,8 @@ final class GenreRouter: ObservableObject {
         guard ambientWindows>=2 else {return}
         var recent=live
         recent.sections=Array(live.sections.suffix(6))
-        let target=signature ? TonePreference.personal.apply(recent).map{$0*0.55}:recent.cuts
-        if !temporarilyAdjusted && zip(target,ambientTarget).contains(where:{abs($0-$1)>0.2}) {
+        let target=signature ? TonePreference.reference.apply(recent,subBassLimit:subBassLimit()).map{$0*0.55}:recent.cuts
+        if !temporarilyAdjusted && (abs(target[0]-ambientTarget[0])>0.01 || zip(target,ambientTarget).contains(where:{abs($0-$1)>0.2})) {
             fade(to:target,duration:3)
             ambientTarget=target
         }
@@ -203,9 +240,10 @@ final class GenreRouter: ObservableObject {
         activeCurve=nil; matchSource=nil
         baseGains=AdaptiveReferences.zeros
         correction=AdaptiveReferences.zeros
-        status="Independent recording"
-        adaptiveNote=adaptiveEnabled ? "Measuring this recording" : "Learning off"
-        activity=adaptiveEnabled ? .learning : .curveApplied
+        let found=adaptiveEnabled && recordings.hasSavedProfile(id)
+        status=found ? "Saved profile found" : "Independent recording"
+        adaptiveNote=adaptiveEnabled ? (found ? "Checking the opening while measuring" : "Measuring this recording") : "Learning off"
+        activity=adaptiveEnabled ? (found ? .matching : .learning) : .curveApplied
         fade(to:AdaptiveReferences.zeros,duration:0.8)
     }
     private func finishRecording(discard:Bool=false) {
@@ -219,7 +257,9 @@ final class GenreRouter: ObservableObject {
         guard independent,enabled,adaptiveEnabled,let id=recordingID,id==matchingID,
               let live=analyzer.recordingSnapshot(),live.sections.count != lastSections else {return}
         lastSections=live.sections.count
-        let saved=recordings.match(id,live)
+        let fullMatch=recordings.match(id,live)
+        let saved=fullMatch ?? recordings.openingMatch(id,live)
+        let checking=saved==nil && recordings.hasSavedProfile(id) && lastSections<6
         let chosen=saved ?? live
         let trusted=saved != nil || live.sections.count>=6
         if !trusted {recordingLevel=0; recordingPeak=0}
@@ -229,12 +269,14 @@ final class GenreRouter: ObservableObject {
         }
         let target: [Float]
         if signature && (saved != nil || live.sections.count>=2) {
-            target=TonePreference.personal.apply(chosen)
+            target=TonePreference.reference.apply(chosen,subBassLimit:subBassLimit())
         } else {target=trusted ? chosen.cuts : AdaptiveReferences.zeros}
         let note=String(format:"%d windows · %.1f LUFS · %.1f dBTP est. · stereo %.2f",lastSections,live.lufs,live.peak,live.correlation)
         adaptiveNote=recordings.writable ? note : "Profile read-only · "+note
         status=String(format:"Dynamics %.1f dB · crest %.1f dB · %d prior plays",live.spread,live.peak-live.lufs,saved?.plays ?? 0)
-        activity=saved != nil ? .remembered : trusted ? .fineTuning : .learning
+        if checking {status="Saved profile found · checking audio"}
+        if saved != nil && fullMatch==nil {status+=" · opening match"}
+        activity=saved != nil ? .remembered : checking ? .matching : trusted ? .fineTuning : .learning
         if !temporarilyAdjusted && target != correction {
             correction=target
             fade(to:target,duration:3)
@@ -364,10 +406,14 @@ final class GenreRouter: ObservableObject {
         analyzer.isActive = enabled && adaptiveEnabled
         #if !PUBLIC_RELEASE
         clientID = defaults.string(forKey: Keys.clientID) ?? ""
-        listenBrainzToken = Keychain.read("listenbrainz_token") ?? ""
-        discogsToken = Keychain.read("discogs_token") ?? ""
         spotify.clientID = clientID
-        isConnected = spotify.hasRefreshToken
+        if !localOnly {
+            if defaults.bool(forKey:Self.consent("spotify")) { isConnected=spotify.restoreSession() }
+            if !independent {
+                if defaults.bool(forKey:Self.consent("listenbrainz_token")) {listenBrainzToken=Keychain.read("listenbrainz_token") ?? ""}
+                if defaults.bool(forKey:Self.consent("discogs_token")) {discogsToken=Keychain.read("discogs_token") ?? ""}
+            }
+        }
         #endif
 
         mapping = Self.loadJSON([String: String].self, key: Keys.mapping)
@@ -441,6 +487,7 @@ final class GenreRouter: ObservableObject {
     func connectOrDisconnect() {
         if isConnected {
             guard spotify.disconnect() else { lastError = "Could not remove the Spotify credential"; return }
+            defaults.removeObject(forKey:Self.consent("spotify"))
             isConnected = false
             if !isMusic { leaveTrack() }
             playlistIDToName.removeAll()
@@ -457,6 +504,7 @@ final class GenreRouter: ObservableObject {
                 await MainActor.run {
                     self.isConnecting = false
                     self.isConnected = true
+                    self.defaults.set(true,forKey:Self.consent("spotify"))
                     self.loadPlaylists(force: true)
                     self.refreshNow()
                 }
@@ -787,12 +835,7 @@ final class GenreRouter: ObservableObject {
                 self.status = "\(curve.title) — \(reason)"
                 let confidence:Float = source == "Artist" ? 0.55 : source == "Playlist fallback" ? 0.75 : 1
                 let baseline = self.eqModel.baseline
-                var target = zip(baseline,self.gains(for:curve)).map { $0 + ($1-$0)*confidence }
-                let name = self.eqModel.currentDeviceName?.lowercased() ?? ""
-                if name.contains("lg ultrafine"), confidence == 1, [.house,.deepHouse,.darkRnB].contains(curve),
-                   self.gains(for:curve) == curve.defaultGains {
-                    target[1] = min(12,target[1]+0.5)
-                }
+                let target = zip(baseline,self.gains(for:curve)).map { $0 + ($1-$0)*confidence }
                 self.setBase(target, key:curve.rawValue, perTrack:true)
             } else {
                 self.returnToDefault(reason: reason)

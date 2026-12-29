@@ -41,6 +41,12 @@ struct ContentView: View {
             .padding(.top, 17)
             volumeControl
                 .padding(.top, 20)
+                .overlay(alignment:.top) {
+                    if audioEngine.keyPermissionMissing {
+                        Button("Volume keys need permission…"){SonoirApp.shared.open("Audio")}
+                            .buttonStyle(.link).font(.caption)
+                    }
+                }
             Rectangle()
                 .fill(FlowPalette(scheme).divider)
                 .frame(height: 1)
@@ -105,8 +111,8 @@ struct ContentView: View {
         let host=SonoirApp.shared
         var items=[PopupItem(title:"Settings…"){host.preferences()},.separator,
                    PopupItem(title:"Launch at login",checked:launchAtLogin.isEnabled){launchAtLogin.isEnabled.toggle()}]
-        if audioEngine.native && audioEngine.outputDeviceUID != nil {
-            items.append(PopupItem(title:"Use volume keys",checked:audioEngine.keysWanted){audioEngine.toggleKeys()})
+        if audioEngine.softwareKeysAvailable {
+            items.append(PopupItem(title:audioEngine.keyPermissionMissing ? "Volume keys need permission…" : "Volume keys…"){host.open("Audio")})
         }
         items.append(PopupItem(title:audioEngine.isRunning ? "Stop processing":"Start processing"){host.process()})
         items.append(.separator)
@@ -128,7 +134,7 @@ struct ContentView: View {
 
             Group {
                 helpRow(icon: "slider.vertical.3", title: "EQ curve", desc: "Drag a point, or use the arrow keys. Double-click to centre it")
-                helpRow(icon: "speaker.wave.2", title: "Volume", desc: "Software volume for HDMI outputs")
+                helpRow(icon: "speaker.wave.2", title: "Volume", desc: "Mac or software volume for this output")
                 helpRow(icon: "square.and.arrow.down", title: "Presets", desc: "Select or save EQ configurations")
                 helpRow(icon: "headphones", title: "AutoEQ", desc: "Apply headphone correction curves")
                 helpRow(icon: "hifispeaker", title: "Device Profiles", desc: "EQ settings saved per output device")
@@ -255,31 +261,31 @@ struct ContentView: View {
     // MARK: - Volume
 
     private var volumeControl: some View {
-        let available = audioEngine.outputDeviceNeedsVolumeControl
+        let available = audioEngine.volumeAvailable
         return VStack(spacing: 3) {
             HStack(spacing: 12) {
-                Button(action: toggleMute) {
-                    Image(systemName: available && eqModel.volume == 0 ? "speaker.slash.fill" : "speaker.fill")
+                Button { audioEngine.toggleMute() } label: {
+                    Image(systemName: available && audioEngine.muted ? "speaker.slash.fill" : "speaker.fill")
                         .foregroundColor(.secondary)
                         .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!available)
-                .help(eqModel.volume == 0 ? "Unmute" : "Mute")
-                .accessibilityLabel(eqModel.volume == 0 ? "Unmute" : "Mute")
+                .help(audioEngine.muted ? "Unmute" : "Mute")
+                .accessibilityLabel(audioEngine.muted ? "Unmute" : "Mute")
 
-                Slider(value: $eqModel.volume, in: 0...1)
+                Slider(value: Binding(get: { audioEngine.displayedVolume }, set: { audioEngine.changeVolume($0) }), in: 0...1)
                     .controlSize(.small)
                     .disabled(!available)
-                    .help(available ? "Software volume" : "This output has its own volume control")
+                    .help(available ? (audioEngine.systemVolume == nil ? "Software volume" : "Mac volume") : "This output has its own volume control")
                     .accessibilityLabel("Volume")
 
                 Image(systemName: "speaker.wave.2.fill")
                     .foregroundColor(.secondary)
                     .accessibilityHidden(true)
 
-                Text(available ? "\(Int(eqModel.volume * 100))%" : "—")
+                Text(available ? "\(Int((audioEngine.displayedVolume * 100).rounded()))%" : "—")
                     .font(.system(size: 11.5).monospacedDigit())
                     .foregroundColor(.secondary)
                     .frame(width: 34, alignment: .trailing)
@@ -290,12 +296,6 @@ struct ContentView: View {
                     .foregroundColor(.secondary)
             }
         }
-    }
-
-    /// Mute is software volume at zero. The level to return to is remembered per output,
-    /// so it survives closing the app while muted.
-    private func toggleMute() {
-        eqModel.toggleSoftwareMute()
     }
 
     // MARK: - Auto EQ

@@ -10,12 +10,98 @@ class AudioEngine: ObservableObject {
     private var outputUnit: AudioUnit?
     @Published private(set) var native = false
     let volumeKeys = VolumeKeys()
+    @Published private(set) var systemVolume: OutputVolume?
+    @Published private(set) var systemVolumeAvailable = false
+    private var volumeListeners: [(AudioDeviceID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+    var softwareKeysAvailable: Bool { native && volumeAvailable && systemVolume == nil }
+    @Published private(set) var volumeAvailable = false
+    var displayedVolume: Float { systemVolume?.scalar ?? softwareVolume }
+    var muted: Bool { systemVolume?.muted ?? (softwareVolume == 0) }
+    private var volumePreference: String { "sm_software_volume_" + (outputDeviceUID ?? "") }
+
+    @MainActor func preferSoftware(_ enabled: Bool) {
+        guard !isRunning, systemVolumeAvailable else { return }
+        UserDefaults.standard.set(enabled, forKey: volumePreference)
+        configureVolume()
+    }
+
+    private func removeVolumeListeners() {
+        for (id, address, block) in volumeListeners {
+            var property = address
+            AudioObjectRemovePropertyListenerBlock(id, &property, .main, block)
+        }
+        volumeListeners.removeAll()
+    }
+
+    private func configureVolume() {
+        removeVolumeListeners()
+        systemVolume = nil
+        systemVolumeAvailable = false
+        volumeAvailable = false
+        guard let id = selectedOutputDeviceID, let uid = outputDeviceUID,
+              DeviceInfo.getDeviceUID(id) == uid else { return }
+        let current = OutputVolume.read(id)
+        systemVolumeAvailable = native && current != nil
+        volumeAvailable = native || current == nil
+        let preference = UserDefaults.standard.object(forKey: volumePreference) as? Bool
+        // Reconsider saved software attenuation if a dock loses and regains controls.
+        if native && current == nil && preference == false {
+            UserDefaults.standard.removeObject(forKey: volumePreference)
+        }
+        if OutputVolume.useSystem(available: systemVolumeAvailable, softwareOverride: preference,
+                                  savedLevel: softwareVolume, keys: UserDefaults.standard.bool(forKey: keyPreference)),
+           let current {
+            systemVolume = current
+            for selector in [current.selector, kAudioDevicePropertyMute] {
+                var property = OutputVolume.address(selector)
+                let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                    self?.refreshSystemVolume()
+                }
+                if AudioObjectAddPropertyListenerBlock(id, &property, .main, block) == noErr {
+                    volumeListeners.append((id, property, block))
+                }
+            }
+        }
+        updateKeys()
+    }
+
+    private func refreshSystemVolume() {
+        guard let previous = systemVolume, let current = OutputVolume.read(previous.device),
+              current != previous, DeviceInfo.getDeviceUID(current.device) == outputDeviceUID else { return }
+        systemVolume = current
+        if comparison != nil { resetListening() }
+        publish()
+    }
+
+    @MainActor func changeVolume(_ value: Float) {
+        guard (0...1).contains(value) else { return }
+        if systemVolume != nil { writeSystemVolume(value) }
+        else { volumeKeys.model?.volume = value }
+    }
+
+    @MainActor func toggleMute() {
+        if systemVolume != nil { writeSystemVolume(nil) }
+        else { volumeKeys.model?.toggleSoftwareMute() }
+    }
+
+    private func writeSystemVolume(_ value: Float?) {
+        guard let previous = systemVolume, previous.device == systemDefaultOutputDevice(),
+              DeviceInfo.getDeviceUID(previous.device) == outputDeviceUID,
+              let current = OutputVolume.read(previous.device), current.write(scalar: value) else {
+            errorMessage = "Couldn’t change Mac volume. Check the output or select software volume in Audio settings."
+            return
+        }
+        refreshSystemVolume()
+    }
+
     private var keyPreference:String { "sm_keys_" + (outputDeviceUID ?? "") }
-    var keysWanted:Bool { UserDefaults.standard.bool(forKey:keyPreference) }
+    var keysWanted:Bool { softwareKeysAvailable && UserDefaults.standard.bool(forKey:keyPreference) }
     func toggleKeys() {
         let enable = !keysWanted
         UserDefaults.standard.set(enable,forKey:keyPreference)
-        if enable { retryKeys() } else { updateKeys() }
+        nextKeys = .distantPast
+        updateKeys()
+        objectWillChange.send()
     }
     private var keyObserver:NSObjectProtocol?
     private var nextKeys=Date.distantPast
@@ -36,12 +122,31 @@ class AudioEngine: ObservableObject {
         nextKeys = .distantPast
         volumeKeys.stop()
         updateKeys()
-        if isRunning && native && keysWanted && !volumeKeys.active && !AXIsProcessTrusted() {
+    }
+    @Published private(set) var keyPermissionMissing=false
+    func requestVolumeAccess() {
+        guard native,keysWanted else {return}
+        if !AXIsProcessTrusted() {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
+            if let url=URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        } else {
+            retryKeys()
         }
     }
     private func updateKeys() {
+        // Never ask for access or attempt a global tap during ordinary playback.
+        let missing = native && keysWanted && outputDeviceUID != nil && !AXIsProcessTrusted()
+        if missing != keyPermissionMissing {
+            keyPermissionMissing=missing
+            nextKeys = .distantPast
+        }
+        if missing {
+            if volumeKeys.active { volumeKeys.stop() }
+            return
+        }
         if isRunning && native && keysWanted && outputDeviceUID != nil {
             if volumeKeys.active {keyDelay=1;return}
             guard Date()>=nextKeys else {return}
@@ -55,9 +160,7 @@ class AudioEngine: ObservableObject {
     func selectNative(_ value: Bool) {
         guard !isRunning else { return }
         native = value
-        if let id = selectedOutputDeviceID {
-            outputDeviceNeedsVolumeControl = native || !DeviceInfo.hasHardwareVolumeControl(id)
-        }
+        configureVolume()
         UserDefaults.standard.set(value, forKey:"sm_native")
         if value, let id = systemDefaultOutputDevice(), id != selectedInputDeviceID,
            getDeviceName(id)?.lowercased().contains("blackhole") == false {
@@ -77,6 +180,7 @@ class AudioEngine: ObservableObject {
     var matchingID: () -> String? = { nil }
     var trackPlan:()->(Float,Float)? = {nil}
     func clearTrackPlan(){
+        resetListening()
         matchCut=0
         headroom=Headroom()
         if isRunning { publish() }
@@ -86,6 +190,7 @@ class AudioEngine: ObservableObject {
     private var trackFrames:Double=0, trackHeavy:Double=0
     private var lastWindow:(frames:UInt64,limited:UInt64,stress:UInt64)=(0,0,0)
     private var previousEnhanced=false
+    private var clampBaseline:UInt64?
     private var mix = MixPlan(bands:Array(repeating:0,count:10),gain:1)
     @Published private(set) var renderedBands:[Float] = []
     var permissionLabel:String {
@@ -99,31 +204,67 @@ class AudioEngine: ObservableObject {
             let initial=false
             return UserDefaults.standard.object(forKey:"sm15_mr4_"+uid) as? Bool ?? initial
         }
-        #if PUBLIC_RELEASE
-        if key=="match" {return UserDefaults.standard.bool(forKey:"sm15_match")}
-        #endif
         return UserDefaults.standard.object(forKey:"sm15_"+key) as? Bool ?? true
     }
     func toggleFeature(_ key:String) {
+        resetListening()
         let suffix=key=="mr4" ? "_"+(outputDeviceUID ?? "") : ""
         UserDefaults.standard.set(!feature(key),forKey:"sm15_"+key+suffix)
+        if key=="enhanced" {refreshTone()}
         if !feature("match") {matchCut=0}
         publish()
     }
-    private var level:Float { outputDeviceNeedsVolumeControl ? softwareVolume : 1 }
+    private var level:Float { systemVolume == nil && volumeAvailable ? softwareVolume : 1 }
     private var enhanced:Bool { automatic() && !eqBypassed && feature("enhanced") }
-    var equipmentKey:String {"sm164_equipment_"+(outputDeviceUID ?? "unknown")}
+    var refreshTone:()->Void = {}
     var equipment:String {
-        get {UserDefaults.standard.string(forKey:equipmentKey) ?? "Automatic"}
-        set {UserDefaults.standard.set(newValue,forKey:equipmentKey);objectWillChange.send();publish()}
+        get {ListeningSystem.selection(outputDeviceUID,legacyMR4:feature("mr4"))}
+        set {
+            guard let id=outputDeviceUID,ListeningSystem.choices.contains(newValue) else {return}
+            UserDefaults.standard.set(newValue,forKey:"sonoir167_device_"+id)
+            refreshTone()
+            objectWillChange.send()
+            resetListening()
+            publish()
+        }
     }
-    var detectedEquipment:String {
-        if equipment != "Automatic" {return equipment}
-        let name=(outputDeviceName ?? "").lowercased()
-        if name.contains("macbook") || name.contains("built-in") {return "Built-in speakers"}
-        if name.contains("airpods") || name.contains("headphone") {return "Headphones"}
-        if name.contains("usb") {return "External speakers"}
-        return "Unknown / display"
+    var endpoint:ListeningSystem {
+        ListeningSystem.resolve(equipment,name:outputDeviceName ?? "")
+    }
+    var bassPreferenceKey:String {"bassTrial."+endpoint.label+"."+(outputDeviceUID ?? "")}
+    var reduceBass:Bool {UserDefaults.standard.bool(forKey:bassPreferenceKey)}
+    @MainActor func setBassPreference(_ reduce:Bool) {
+        guard outputDeviceUID != nil else {return}
+        UserDefaults.standard.set(reduce,forKey:bassPreferenceKey)
+        objectWillChange.send()
+        listen("Normal")
+    }
+    private var bassGuard=BassGuard()
+    private var appliedBass:[Float]=[0,0,0]
+    private var comparison:(plan:MixPlan,scale:ListeningComparison)?
+    @Published private(set) var listenMode="Normal"
+    @Published private(set) var comparisonReady=false
+    private func resetListening(){
+        comparison=nil
+        if listenMode != "Normal" {listenMode="Normal"}
+        bassGuard=BassGuard()
+        comparisonReady=false
+    }
+    func listen(_ mode:String){
+        if mode=="Normal" {
+            comparison=nil
+            listenMode=mode
+            publish()
+            return
+        }
+        guard enhanced,isRunning,comparisonReady else {return}
+        if comparison==nil {
+            let recent=analyzer.recentEnergy()
+            guard recent.seconds>=3,let scale=ListeningComparison(bands:mix.bands,power:recent.spectrum,rate:rate) else {return}
+            comparison=(mix,scale)
+        }
+        listenMode=mode
+        publish()
     }
     func startDefault(){
         guard !isRunning else {return}
@@ -137,25 +278,32 @@ class AudioEngine: ObservableObject {
         }
         start()
     }
+    // Manual and adaptive EQ share this single triple-buffer producer.
     private func publish() {
+        dispatchPrecondition(condition: .onQueue(.main))
         guard rate > 0 else { return }
         previousEnhanced=enhanced
         let base=automatic() ? headroom.apply(eqGains) : eqGains
         if enhanced {
-            mix=MixPlan.make(base,volume:level,rate:rate,speaker:feature("mr4"),
-                compensate:feature("contour"),match:matchCut,protect:feature("reserve"))
+            let system=endpoint
+            mix=MixPlan.make(base,volume:level,listeningLevel:systemVolume?.scalar,rate:rate,speaker:system.family == .mr4,
+                compensate:feature("contour"),match:matchCut,protect:feature("reserve"),
+                endpoint:system,bassTrim:bassGuard.trim,punchTrim:bassGuard.punchTrim)
+            if bassGuard.punchTrim>0 || bassGuard.trim.contains(where:{$0>0}) {
+                let withoutGuard=MixPlan.make(base,volume:level,listeningLevel:systemVolume?.scalar,rate:rate,speaker:system.family == .mr4,
+                    compensate:feature("contour"),match:matchCut,protect:false,endpoint:system)
+                appliedBass=(0..<3).map{withoutGuard.bands[$0]-mix.bands[$0]}
+            } else {appliedBass=[0,0,0]}
+            if reduceBass {mix.removeDepthBoost()}
+            // Compare a fixed EQ plan. Always honour lower gain, including mute.
+            if let trial=comparison {
+                mix=trial.scale.render(trial.plan,mode:listenMode,ceiling:mix.gain)
+            }
         } else {
+            if comparison != nil {resetListening()}
+            appliedBass=[0,0,0]
             mix=MixPlan(bands:base,gain:level)
         }
-        #if PUBLIC_RELEASE
-        if enhanced && !feature("mr4") {
-            let kind=detectedEquipment
-            let cap:Float=kind=="Built-in speakers" ? 0 : kind=="External speakers" ? 3.5 : 1.5
-            mix.bands[0]=min(0,mix.bands[0])
-            mix.bands[1]=min(cap,mix.bands[1])
-            mix.bands[2]=min(cap+0.75,mix.bands[2])
-        }
-        #endif
         if renderedBands != mix.bands { renderedBands=mix.bands }
         SMConfigure(render,mix.bands,eqBypassed,mix.gain)
     }
@@ -163,7 +311,7 @@ class AudioEngine: ObservableObject {
         guard native && isRunning else {return true}
         let alert=NSAlert()
         alert.messageText="Pause playback before releasing system audio"
-        alert.informativeText="Sonoir volume, mute and limiting will stop. The monitor may play at its full hardware setting."
+        alert.informativeText = systemVolume != nil ? "EQ and limiting will stop. Mac volume and mute stay in effect." : "Sonoir volume, mute and limiting will stop. The monitor may play at its full hardware setting."
         alert.addButton(withTitle:"Keep processing")
         alert.addButton(withTitle:"Continue")
         return alert.runModal() == .alertSecondButtonReturn
@@ -180,7 +328,6 @@ class AudioEngine: ObservableObject {
     @Published var softwareVolume: Float = 1.0
 
     // Device info
-    @Published var outputDeviceNeedsVolumeControl = false
     @Published var outputDeviceUID: String?
     @Published var outputDeviceName: String?
 
@@ -238,12 +385,13 @@ class AudioEngine: ObservableObject {
 
     deinit {
         if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+        removeVolumeListeners()
         removeRecoveryHooks()
         cleanup()
     }
 
     /// Keeps the engine in sync with the EQ model even while the menu bar window is closed.
-    func attach(eqModel: EQModel) {
+    @MainActor func attach(eqModel: EQModel) {
         volumeKeys.model = eqModel
         setAllGains(eqModel.bands)
         setBypass(!eqModel.isEnabled)
@@ -256,19 +404,20 @@ class AudioEngine: ObservableObject {
         }
     }
 
-    func setVolume(_ volume: Float) {
+    @MainActor func setVolume(_ volume: Float) {
+        if comparison != nil && volume != softwareVolume {resetListening()}
         softwareVolume = max(0.0, min(1.0, volume))
         publish()
     }
 
 
-    func setAllGains(_ gains: [Float]) {
+    @MainActor func setAllGains(_ gains: [Float]) {
         guard gains.count == 10 else { return }
         eqGains = gains
         publish()
     }
 
-    func setBypass(_ bypass: Bool) {
+    @MainActor func setBypass(_ bypass: Bool) {
         eqBypassed = bypass
         publish()
     }
@@ -306,12 +455,13 @@ class AudioEngine: ObservableObject {
         // Get device info
         if let name = getDeviceName(deviceID),
            let uid = DeviceInfo.getDeviceUID(deviceID) {
+            if uid != outputDeviceUID {resetListening()}
             outputDeviceUID = uid
             outputDeviceName = name
-            outputDeviceNeedsVolumeControl = native || !DeviceInfo.hasHardwareVolumeControl(deviceID)
 
             // Notify about device change
             onOutputDeviceChanged?(deviceID, uid, name)
+            configureVolume()
         }
     }
 
@@ -351,7 +501,9 @@ class AudioEngine: ObservableObject {
     private func startEngine(restoring:Bool=false) {
         guard !isRunning else { return }
 
-        guard let outputDeviceID = selectedOutputDeviceID else { errorMessage = "Choose an output"; return }
+        guard let outputDeviceID = selectedOutputDeviceID, let uid = outputDeviceUID,
+              DeviceInfo.getDeviceUID(outputDeviceID) == uid else { errorMessage = "Choose an output"; return }
+        configureVolume()
         do {
             let inputDeviceID: AudioDeviceID
             if native, #available(macOS 14.4, *) {
@@ -428,6 +580,7 @@ class AudioEngine: ObservableObject {
             trendStart = nil
             drift = "Measuring buffer trend"
             audioDiagnostics = []
+            clampBaseline=nil
             publish()
 
             // Start units
@@ -620,6 +773,7 @@ class AudioEngine: ObservableObject {
     }
 
     private func cleanup() {
+        resetListening()
         volumeKeys.stop()
         if let unit = inputUnit {
             AudioOutputUnitStop(unit)
@@ -744,6 +898,8 @@ extension AudioEngine {
     }
 
     private func watchdogTick() {
+        refreshSystemVolume()
+        if isRunning && native && keysWanted && AXIsProcessTrusted() {volumeKeys.maintain()}
         updateKeys()
         guard wantsRunning else { return }
         if isRunning {
@@ -751,10 +907,23 @@ extension AudioEngine {
             waitingForAudio = s.signal == lastSignal
             lastSignal = s.signal
             let before = headroom.trim
-            if automatic() && !eqBypassed {
+            let previousBass=bassGuard.trim, previousPunch=bassGuard.punchTrim
+            let recent=analyzer.recentEnergy()
+            let ready=enhanced && analyzer.isActive && recent.seconds>=3 && !waitingForAudio
+            if ready != comparisonReady {comparisonReady=ready}
+            if comparison != nil && (!ready || matchingID() != windowTrack) {listen("Normal")}
+            if comparison == nil {
+                if enhanced && feature("bassGuard") {
+                    let samples=Double(max(1,s.frames &- lastWindow.frames))
+                    let stressed=Double(s.stressed &- lastWindow.stress)/samples
+                    bassGuard.update(recent.bands,stressed:stressed,active:ready)
+                    bassGuard.updatePunch(ready && endpoint.family == .mr5 && recent.punch)
+                } else {bassGuard=BassGuard()}
+            }
+            if comparison == nil && automatic() && !eqBypassed {
                 headroom.update(frames:s.frames, stressed:s.stressed, gains:enhanced ? mix.bands : eqGains, rate:rate,
                                 volume:mix.gain)
-            } else { headroom = Headroom() }
+            } else if comparison == nil { headroom = Headroom() }
             let oldCut=matchCut
             var desired:Float=0
             if enhanced && matchingID() != nil {
@@ -763,9 +932,11 @@ extension AudioEngine {
                     desired=max(feature("match") ? loud:0,feature("reserve") ? max(0,peak+margin):0)
                 } else if feature("match") {desired=analyzer.trackCut}
             }
-            matchCut += min(0.5,max(-0.5,desired-matchCut))
-            if headroom.trim != before || oldCut != matchCut || previousEnhanced != enhanced { publish() }
+            if comparison == nil {matchCut += min(0.5,max(-0.5,desired-matchCut))}
+            if bassGuard.punchTrim != previousPunch || bassGuard.trim != previousBass || headroom.trim != before || oldCut != matchCut || previousEnhanced != enhanced { publish() }
             let count=Double(max(1,s.frames &- lastWindow.frames))
+            let recentClamps=clampBaseline.map {s.clamps >= $0 ? s.clamps-$0 : 0} ?? 0
+            clampBaseline=s.clamps
             let currentID=matchingID()
             if currentID != windowTrack {
                 windowTrack=currentID
@@ -794,12 +965,18 @@ extension AudioEngine {
             let reduction = -20 * log10(max(0.000001, Double(s.minimumGain)))
             let percent = Double(s.limited) * 100 / Double(max(1,s.frames))
             audioDiagnostics = [
+                "Output · "+(outputDeviceName ?? "Unknown")+" · "+(systemVolume != nil ? "Mac volume" : volumeAvailable ? "Software volume" : "Device volume"),
+                "Equipment · "+endpoint.label+" · "+listenMode,
+                String(format:"Bass energy %.0f%% · total guard trim at 32 / 64 / 125 Hz %.2f / %.2f / %.2f dB",100*bassGuard.share,appliedBass[0],appliedBass[1],appliedBass[2]),
+                String(format:"64 Hz transient trim applied %.2f dB",mix.transientReduction),
+                eqBypassed ? "EQ bypassed" : String(format:"32 / 64 / 125 Hz · %+.2f / %+.2f / %+.2f dB",mix.bands[0],mix.bands[1],mix.bands[2]),
+                String(format:"Output gain %.3f · last interval clamps %llu",mix.gain,recentClamps),
                 "\(Int(rate)) Hz · buffer \(s.fill) frames (Δ \(delta))",
                 String(format:"Last interval · limiting %.1f%% · >1 dB %.1f%%",busy,heavy),
                 String(format:"Reserve %.1f dB · extra level cut %.1f dB",mix.reserve,mix.match),
                 drift, String(format:"Automatic boost reduction %.2f dB",headroom.trim),
                 "Under \(s.underruns) · over \(s.overruns) · I/O errors \(s.errors) · analysis skips \(s.skipped)",
-                String(format:"Limiter max %.1f dB · active %.1f%% · clamps %llu", reduction, percent, s.clamps)]
+                String(format:"Session limiter max %.1f dB · active %.1f%% · clamps %llu", reduction, percent, s.clamps)]
         }
         if isRunning && trackFrames>0 {
             audioDiagnostics.append(String(format:"Track · >1 dB %.2f%% over %.0f s",min(100,100*trackHeavy/trackFrames),trackFrames/rate))

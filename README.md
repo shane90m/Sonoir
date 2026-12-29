@@ -6,20 +6,23 @@
 
 A little warmth can give an acoustic guitar more body. On a club track, that same boost might blur the kick and bass line. Sonoir listens to how the mix changes as the song builds. It takes your type of speakers or headphones into account and adjusts the balance where it can help. Sometimes it leaves the mix almost untouched.
 
-The goal is **playback tuned to your taste**. This beta takes the first step by learning individual recordings. Learning which sound you personally prefer comes next.
+Try an optional **three-track bass test** for each listening setup. You can keep the reference sound or let your A/B choices set the bass preference.
 
-**[Beta downloads for Mac](https://github.com/shane90m/Sonoir/releases)** · Sonoir was previously called SoundMax+. The 16.4 installer uses the original name and sliders icon. The S icon appears from 16.4.1. Quit the old app before opening Sonoir.
+**[Download Sonoir Beta 16.11.1 for Apple silicon](https://raw.githubusercontent.com/shane90m/Sonoir/main/downloads/Sonoir-16.11.1-Beta.dmg)** · [SHA-256](downloads/SHA256SUMS.txt) · [Release notes](CHANGELOG-16.11.1.md)
+
+This is an ad hoc signed beta. Apple has not notarised it. Quit any earlier version before opening the app.
 
 ## Get started
 
-On **macOS 14.4 or later**, everything you need is in one download. The same installer works with Apple silicon and Intel Macs.
+On **macOS 14.4 or later**, everything you need is in one download. Version 16.11.1 requires a Mac with Apple silicon.
 
-1. Open the latest beta above, download the **.dmg** under **Assets** and open it.
+1. Download the disk image above and open it.
 2. Drag **Sonoir Beta** into **Applications**, then open it from there.
 3. Pause your music and choose your usual speakers or headphones. Start at a low volume. Click **Start processing** and allow access to system audio so Sonoir can adjust what you hear.
-4. Play a favourite track. Click the **S icon** near the clock to see what Sonoir is doing. Leave **Auto EQ** on and give the song time to build.
+4. If you use a Mac headphone jack, select External Headphones as Output. Under **Settings → Audio → Listening through**, choose your actual speakers, such as **Bose Companion 3**. Choose **Calibrate** to compare three songs or **Skip** to use the 16.11 reference sound.
+5. Play a favourite track. Click the **S icon** near the clock to see what Sonoir is doing. Leave **Auto EQ** on and give the song time to build.
 
-> **Pause before quitting, stopping processing or switching speakers.** Sonoir’s volume and mute controls stop working when you quit, so playback can suddenly get louder.
+> **Pause before quitting, stopping processing or switching speakers.** Software volume and mute stop working when you quit, so playback can suddenly get louder.
 
 <details>
 <summary><strong>My Mac won’t open the app</strong></summary>
@@ -43,7 +46,7 @@ These older versions need [BlackHole 2ch](https://github.com/ExistentialAudio/Bl
 
 ## Try it with a track you know inside out
 
-Play the same passage twice. Use the **switch at the top right** of Sonoir to turn the EQ off and back on. Keep the two versions as close in loudness as you can and leave **Auto EQ** on.
+Play the same passage twice. Under **Settings → Diagnostics**, switch between **Processed** and **Flat** at a fixed volume. Both retain the limiter. Loudness matching is approximate. Choose **Normal** to resume live adjustments.
 
 - When the bass comes in, can you still hear the shape of the kick and follow the bass line separately?
 - When the chorus opens up, does the vocal hold its place? Do the drums still hit as hard?
@@ -53,7 +56,7 @@ Play the same passage twice. Use the **switch at the top right** of Sonoir to tu
 <summary><strong>Getting the best sound from your setup</strong></summary>
 
 - Start with the defaults. Temporarily switch off any other EQ or bass boost so you can hear what Sonoir changes.
-- If your speakers plug into a monitor, your Mac may only see the display. Right-click the S icon and choose **Settings → Audio → Equipment → External speakers**.
+- If your speakers plug into a monitor, your Mac may only see the display. Right-click the S icon and choose **Settings → Audio → Listening through → External speakers**.
 - If you produce or DJ, try a mix of your own on a familiar system. This beta is for listening. Switch it off before making final mix decisions or playing a live set.
 
 </details>
@@ -70,7 +73,11 @@ Start the next song. If details are still missing, right-click the S icon and op
 <details>
 <summary><strong>My volume keys don’t work or the monitor responds slowly</strong></summary>
 
-Try the volume slider in Sonoir. If that works, enable **Settings → Audio → Use volume keys for this output**. Follow the permission prompt, then choose **Settings → Diagnostics → Retry volume keys**. If you use BetterDisplay, try turning off its volume shortcuts for that screen.
+With native capture, Sonoir uses Mac volume and mute when both are writable. This depends on the selected audio output, including a monitor connected directly or through a USB-C hub. Existing reduced, muted or keyboard-controlled profiles keep software volume. A hub may appear as a new output.
+
+If the Mac slider moves but the sound stays the same, pause playback and stop processing. In **Settings → Audio**, enable **Use software volume for this output** and restart processing. Fixed outputs use software volume automatically. Before switching back, lower Mac volume because the software level and mute will no longer apply.
+
+For software volume, **Use volume keys for this output** is optional. Choose **Review volume key access** only if you’re comfortable granting Accessibility. The slider works without it. Disable conflicting BetterDisplay volume shortcuts for that screen.
 
 </details>
 
@@ -84,13 +91,15 @@ Pause playback. Check that your Mac and Sonoir have the same speakers or headpho
 <details>
 <summary><strong>The bass feels too heavy or the drums lose their punch</strong></summary>
 
-Check **Settings → Audio → Equipment** first. Then try the same passage with **Settings → Personalisation → Adapt bass and warmth to each recording** switched off. If that helps, tell me which track you tried and what changed.
+Check **Settings → Audio → Listening through** first. Then try the same passage with **Settings → Personalisation → Adapt bass and warmth to each recording** switched off. If that helps, tell me which track you tried and what changed.
 
 </details>
 
-## What’s next
+## How the bass test works
 
-I’m exploring a one-off listening test. You’d hear two versions of the same passage at the same volume and pick your favourite. A few choices could teach Sonoir how much warmth, bass and brightness you enjoy, without asking you to rate every song.
+In **Settings → Personalisation**, compare A and B on three different songs. Listen to both at the same volume, then choose your favourite or **Tie / unsure**. Sonoir randomises the order and estimates loudness matching. For unidentified audio, enter a distinct name for each song. These test labels stay in memory. Choose another song if there is no boost to compare.
+
+One version removes the positive 64 Hz boost. If you prefer it twice or more, Sonoir saves that choice for the current output and speaker model. Otherwise the 16.11 reference stays active. Reset or repeat the test in Personalisation. The comparison does not adjust hardware volume or measure room acoustics.
 
 ## Tell me what you hear
 
@@ -118,7 +127,7 @@ SOUNDMAX_SIGN_IDENTITY=- bash build-patched.sh
 bash scripts/package-beta.sh
 ```
 
-The build creates a universal app under `build/public` and a verified DMG at the repository root. Use the commands above for 16.4.1. Older Xcode project and release instructions do not apply.
+The build creates an Apple silicon app under `build/public` and a verified DMG at the repository root. Use the commands above for 16.11.1. Older Xcode project and release instructions do not apply.
 
 </details>
 

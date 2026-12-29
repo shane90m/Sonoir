@@ -1,12 +1,35 @@
-Sonoir Beta 16.4.1   •   Apple silicon and Intel
+Sonoir Beta 16.11.1   •   Apple silicon only
 
-1. Drag Sonoir Beta into Applications. Eject the disk image. Quit SoundMax and any other copies of Sonoir.
-2. Open Sonoir Beta from Applications. This private beta is ad hoc signed and has not been notarised by Apple. Only proceed if you trust the source. If macOS cannot verify the developer, look in System Settings → Privacy & Security for Open Anyway after trying to open it. If blocked by your Mac's policy, stop.
+Requires an Apple silicon Mac with macOS 13 or later. Native capture requires macOS 14.4 or later.
+
+Bose Companion 3
+Choose the actual output in Mac Sound settings. If the speakers connect directly to the Mac headphone jack, look for External Headphones. After starting processing, choose Settings → Audio → Listening through → Bose Companion 3. Check the equipment name in Diagnostics. This profile uses conservative desktop limits. It has no measured speaker or room correction. Keep the bass module setting fixed for the first listen.
+
+1. Drag Sonoir Beta into Applications. Eject the disk image. Quit any earlier version first.
+2. Open Sonoir Beta from Applications. This beta is ad hoc signed and has not been notarised by Apple. Only proceed if you trust the source. If macOS cannot verify the developer, look in System Settings → Privacy & Security for Open Anyway after trying to open it. If blocked by your Mac's policy, stop.
 3. Pause music and choose a comfortable output level on your hardware. Choose your speakers in Mac Sound settings. On macOS 14.4 or newer, click Start processing and allow system audio capture. Relaunch if prompted. On 13 through 14.3 you also need BlackHole 2ch installed and audio input permission.
-4. Play a new song in the Apple Music desktop app. If the title is missing or you want cover art, select Settings → Accounts → Read Music details and artwork, then allow Automation for Music. Artwork availability varies. No developer accounts or API keys are required.
-5. Left-click the sliders in the menu bar for EQ, right-click for Settings and Quit. Volume keys are optional. Enable them under Audio if available. Diagnostics shows permission and engine status.
+4. Play a new song in the Apple Music desktop app. If the title is missing or you want cover art, select Settings → Accounts → Read Music details and artwork, then allow Automation for Music. Artwork availability varies.
+5. Click the Sonoir S in the menu bar for EQ, right-click for Settings and Quit. Use the volume slider. No keyboard access is needed for EQ.
 
-Balanced uses independent profiles for recognised Music tracks. Other system audio receives EQ without Spotify sign-in or genre services. Audio is processed locally. Reports include technical counters and OS version only. Share a report manually if you wish.
+What you can skip
+• Music access is optional. It adds track details and artwork.
+• Keyboard control is off on new installs. macOS offers broad control for this feature. Only choose Settings → Audio → Review volume key access if you want Sonoir to handle volume and mute keys. No Full Disk Access is needed.
+• Upgrading? Your Mac may ask again for system sound. Check Launch at login and your volume before playing.
+
+Balanced uses independent profiles for recognised Music tracks. Other system audio receives EQ without Spotify sign-in or genre services. Audio is processed locally. Reports include the output name, equipment selection, audio diagnostics and OS version. Review the file for identifying device names before sharing. Share a report manually if you wish.
 
 Pause before stopping or quitting. Software attenuation and mute end when processing stops and sound can become much louder. Leave the physical volume at a comfortable level.
 For updates, quit and replace the same edition in Applications. Do not delete its support files.
+
+In the player select Output first (External Headphones for a Mac headphone jack). Choose Settings → Audio → Listening through once for each connection. A monitor or audio interface cannot tell Sonoir which speakers you plugged into it. Choose Studio monitors if your model is missing. Changing the speakers behind the same output requires updating this choice.
+
+In Diagnostics, listen to Processed and Flat after several seconds of music. No 64 boost removes only positive gain from the 64 Hz band. The comparison estimates levels and keeps the limiter active. Return to Normal for live adjustments. Start quietly. This beta is for stereo playback. Stop processing before critical mixing or recording.
+
+Optional three-track calibration
+After setup choose Calibrate or Skip. Skip uses the 16.11 reference sound with limits for your selected equipment. You can return through Settings → Personalisation.
+
+Choose three familiar songs, one at a time. Let each play until A and B are available. For unidentified system audio, enter a different song name each round. Keep the song and volume steady while you switch. Hear both versions, then choose Prefer A, Prefer B or Tie / unsure. If there is no 64 Hz boost, choose another passage or song.
+
+The order is random. One version removes the positive 64 Hz boost. If that version wins at least twice, Sonoir switches off automatic 64 Hz boost for this output and speaker selection. Otherwise it keeps the reference. The result stays on this Mac. Starting again resets the previous bass choice. The test does not change speaker controls or measure your room.
+
+Feedback is optional. A song, timestamp, device and what you heard are enough. No report is sent automatically.

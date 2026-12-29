@@ -1,4 +1,5 @@
-#include "../Sonoir/Audio/Render.c"
+#define ANALYZER_FIXTURE
+#include "PunchAudit.c"
 // Test-only deterministic impulses in opposite channels. No hardware or audio file.
 void SMFixture(SMRender *s, int n) {
     uint64_t m=s->analysisIn;

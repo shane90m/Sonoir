@@ -35,89 +35,146 @@ extension EQModel {
     }
 }
 
-// Main run loop only. Only system-defined media events are requested.
-final class VolumeKeys {
-    var onFailure:(()->Void)?
-    private var generation=0
-    weak var model: EQModel?
-    private var port: CFMachPort?
+// A media tap needs to return even when the main thread is busy with UI or devices.
+// The worker retains its callback context until its run loop exits.
+private final class MediaListener {
+    private let deliver: (VolumeCommand?, Bool) -> Void
+    private(set) var port: CFMachPort?
     private var source: CFRunLoopSource?
-    private var panel: NSPanel?
-    private var hide: Timer?
-    var active:Bool { port.map { CGEvent.tapIsEnabled(tap:$0) } ?? false }
+    private var loop: CFRunLoop?
+    init(_ deliver: @escaping (VolumeCommand?, Bool) -> Void) { self.deliver = deliver }
 
-    private var failure = "Volume keys waiting to start"
-    private var received = false
-    var status: String {
-        if !active { return port == nil ? failure : "Volume listener disabled by macOS" }
-        return received ? "Volume keys active — key received" : "Volume keys active — waiting for a key"
+    var active: Bool {
+        guard let port, let source, let loop else { return false }
+        return CFMachPortIsValid(port) && CFRunLoopSourceIsValid(source)
+            && CFRunLoopContainsSource(loop,source,.defaultMode) && CGEvent.tapIsEnabled(tap:port)
     }
 
-    func stop() {
-        generation &+= 1
-        received = false
-        failure = "Volume keys waiting to start"
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(),source,.commonModes) }
-        if let port { CFMachPortInvalidate(port) }
-        source = nil
-        port = nil
-        hide?.invalidate()
-        panel?.orderOut(nil)
-    }
-    deinit { stop() }
-
-    func start() {
-        guard !active else { return }
-        stop()
-        // Let Core Graphics check the requested media-only mask directly.
-        for location in [CGEventTapLocation.cgSessionEventTap, .cgAnnotatedSessionEventTap] {
-            if install(at: location) { return }
-        }
-        failure = AXIsProcessTrusted() ? "macOS refused both volume listeners" : "Listener unavailable — permission needed"
-    }
-
-    private func install(at location: CGEventTapLocation) -> Bool {
+    func install(at location: CGEventTapLocation) -> Bool {
         guard let tap = CGEvent.tapCreate(tap:location,
             place:.headInsertEventTap, options:.defaultTap,
             eventsOfInterest:CGEventMask(1) << NSEvent.EventType.systemDefined.rawValue,
             callback:{ _,type,event,ref in
                 let pass = Unmanaged.passUnretained(event)
-                guard let ref else { return pass }
-                let owner = Unmanaged<VolumeKeys>.fromOpaque(ref).takeUnretainedValue()
+                guard let ref else {return pass}
+                let listener = Unmanaged<MediaListener>.fromOpaque(ref).takeUnretainedValue()
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    let token=owner.generation
-                    DispatchQueue.main.async { [weak owner] in
-                        guard let owner,owner.generation==token else {return}
-                        owner.onFailure?()
+                    if let port=listener.port, CFMachPortIsValid(port) {
+                        CGEvent.tapEnable(tap:port,enable:true)
                     }
+                    listener.deliver(nil,false)
                     return pass
                 }
-                guard let e = NSEvent(cgEvent:event), e.type == .systemDefined, e.subtype.rawValue == 8,
-                      let command = VolumeCommand.decode(e.data1), let model = owner.model else { return pass }
-                if VolumeCommand.pressed(e.data1) {
-                    let token=owner.generation
-                    let fine=e.modifierFlags.contains(.shift)
-                    DispatchQueue.main.async { [weak owner] in
-                    guard let owner,owner.generation==token else {return}
-                    owner.received = true
-                    if command == .mute { model.toggleSoftwareMute() }
-                    else { model.volume = command.next(model.volume,fine:fine) }
-                    owner.show(model.volume)
-                    }
+                return autoreleasepool {
+                    guard let e=NSEvent(cgEvent:event), e.type == .systemDefined,
+                          e.subtype.rawValue == 8, let key=VolumeCommand.decode(e.data1) else {return pass}
+                    if VolumeCommand.pressed(e.data1) {listener.deliver(key,e.modifierFlags.contains(.shift))}
+                    return nil
                 }
-                return nil
-            }, userInfo:Unmanaged.passUnretained(self).toOpaque()) else { return false }
-        guard let runSource = CFMachPortCreateRunLoopSource(nil,tap,0) else {
+            }, userInfo:Unmanaged.passUnretained(self).toOpaque()) else {return false}
+        guard let source=CFMachPortCreateRunLoopSource(nil,tap,0) else {
             CFMachPortInvalidate(tap)
             return false
         }
-        port = tap
-        source = runSource
-        CFRunLoopAddSource(CFRunLoopGetMain(),runSource,.commonModes)
-        CGEvent.tapEnable(tap:tap,enable:true)
-        if active { return true }
-        stop()
+        self.port=tap
+        self.source=source
+        let ready=DispatchSemaphore(value:0)
+        let worker=Thread { [self] in
+            let runLoop=CFRunLoopGetCurrent()!
+            loop=runLoop
+            CFRunLoopAddSource(runLoop,source,.defaultMode)
+            CGEvent.tapEnable(tap:tap,enable:true)
+            ready.signal()
+            withExtendedLifetime(self) {CFRunLoopRun()}
+        }
+        worker.name="Sonoir volume keys"
+        worker.qualityOfService = .userInitiated
+        worker.start()
+        ready.wait()
+        if active {return true}
+        invalidate()
         return false
+    }
+
+    func invalidate() {
+        if let port {CFMachPortInvalidate(port)}
+        if let source {CFRunLoopSourceInvalidate(source)}
+        if let loop {CFRunLoopStop(loop)}
+    }
+}
+
+// Main thread only. An enabled tap can still be downstream of another volume utility.
+final class VolumeKeys {
+    var onFailure:(()->Void)?
+    private var generation=0
+    weak var model: EQModel?
+    private var listener: MediaListener?
+    private var panel: NSPanel?
+    private var hide: Timer?
+    var active:Bool {listener?.active == true}
+    private var received=false
+    private var interruptions=0
+    private var renewals=0
+    private var lastActivity:TimeInterval=0
+    private var failure="Volume keys waiting to start"
+    var status:String {
+        guard active else {return listener == nil ? failure : "Volume listener interrupted"}
+        let state=received ? "key received" : "waiting for a key"
+        return "Volume keys active — "+state+" · interruptions \(interruptions) · renewals \(renewals)"
+    }
+    func stop() {
+        generation &+= 1
+        listener?.invalidate()
+        listener=nil
+        received=false
+        failure="Volume keys waiting to start"
+        hide?.invalidate()
+        panel?.orderOut(nil)
+    }
+    deinit {stop()}
+
+    func start() {
+        guard !active,model != nil else {return}
+        stop()
+        let token=generation
+        for location in [CGEventTapLocation.cgSessionEventTap,.cgAnnotatedSessionEventTap] {
+            let tap=MediaListener { [weak self] key,fine in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,self.generation==token,let model=self.model else {return}
+                    guard let key else {
+                        self.interruptions+=1
+                        if !self.active {self.onFailure?()}
+                        return
+                    }
+                    self.lastActivity=ProcessInfo.processInfo.systemUptime
+                    self.received=true
+                    if key == .mute {model.toggleSoftwareMute()}
+                    else {model.volume=key.next(model.volume,fine:fine)}
+                    self.show(model.volume)
+                }
+            }
+            if tap.install(at:location) {
+                listener=tap
+                lastActivity=ProcessInfo.processInfo.systemUptime
+                return
+            }
+        }
+        failure=AXIsProcessTrusted() ? "macOS refused both volume listeners" : "Listener unavailable — permission needed"
+    }
+
+    func maintain() {
+        guard listener != nil else {return}
+        if !active {
+            interruptions+=1
+            stop()
+            return
+        }
+        // A silent listener has no reliable way to distinguish a lost key from no input.
+        // Renew after a quiet interval only. Never rotate during key repeat.
+        if ProcessInfo.processInfo.systemUptime-lastActivity >= 60 {
+            renewals+=1
+            stop()
+        }
     }
 
     private func show(_ value:Float) {
