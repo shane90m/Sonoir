@@ -1,6 +1,6 @@
 # Sonoir listening guide
 
-
+Sonoir is an intelligent, adaptive audio equaliser for macOS, designed to personalise your listening experience by understanding each individual track, your listening preferences and the audio system you’re using.
 
 On **macOS 14.4 or later**, everything you need is in one download. Version 16.11.1 requires a Mac with Apple silicon.
 
