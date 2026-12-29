@@ -122,6 +122,9 @@ struct NowPlayingView: View {
         if router.independent {
             if router.track == nil {return Status(text:"System audio",color:quiet)}
             if !router.adaptiveEnabled {return Status(text:"Learning off",color:quiet)}
+            if router.activity == .matching && router.matchingID != nil {
+                return Status(text:"Checking saved track…",color:palette.accent,pulsing:true)
+            }
             if router.activity == .fineTuning {return Status(text:"Recording analysed",color:palette.success)}
         }
         switch router.activity {

@@ -7,6 +7,22 @@ import Foundation
         precondition(song.id == replay.id && song.id != remix.id && song.id.hasPrefix("applemusic:"))
         precondition(MusicTrack(["Name":"Title"]) == nil)
         precondition(MusicReader.property("pTrk").descriptorType == MusicReader.code("obj "))
+        // The same monitor can present different controls through a dock.
+        precondition(!OutputVolume.useSystem(available:false, softwareOverride:false, savedLevel:1, keys:false))
+        precondition(OutputVolume.useSystem(available:true, softwareOverride:nil, savedLevel:1, keys:false))
+        precondition(!OutputVolume.useSystem(available:true, softwareOverride:true, savedLevel:1, keys:false))
+        precondition(!OutputVolume.useSystem(available:true, softwareOverride:nil, savedLevel:1, keys:true))
+        for saved:Float in [0, 0.35] {
+            precondition(!OutputVolume.useSystem(available:true, softwareOverride:nil, savedLevel:saved, keys:false))
+            precondition(OutputVolume.useSystem(available:true, softwareOverride:false, savedLevel:saved, keys:true))
+        }
+        let boost = [Float](repeating:4,count:10)
+        let hardware = MixPlan.make(boost,volume:1,listeningLevel:0.25,rate:48000,speaker:false,compensate:true,match:0,protect:true)
+        let software = MixPlan.make(boost,volume:0.25,rate:48000,speaker:false,compensate:true,match:0,protect:true)
+        precondition(hardware.bands == software.bands && hardware.bands != boost)
+        precondition(hardware.reserve > software.reserve && software.gain == 0.25)
+        precondition(abs(hardware.gain - pow(10,-hardware.reserve/20)) < 0.0001)
+        print("PASS: hybrid volume, fixed outputs, overrides, upgrade levels, contour and digital reserve")
         var h = Headroom()
         let bands:[Float] = [2,5,4,1,0,0,0,0,1,1]
         precondition(abs(Headroom.peak(bands,rate:48000)-6.22)<0.1)

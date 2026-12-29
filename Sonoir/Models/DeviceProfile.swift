@@ -1,3 +1,4 @@
+import AudioToolbox
 import Foundation
 import CoreAudio
 
@@ -102,28 +103,6 @@ struct DeviceInfo {
               let result else { return nil }
         return result.takeRetainedValue() as String
     }
-    static func hasHardwareVolumeControl(_ deviceID: AudioDeviceID) -> Bool {
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyVolumeScalar,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        // Check if volume is settable
-        var isSettable: DarwinBoolean = false
-        let status = AudioObjectIsPropertySettable(deviceID, &propertyAddress, &isSettable)
-
-        if status == noErr && isSettable.boolValue {
-            return true
-        }
-
-        // Also check channel 1
-        propertyAddress.mElement = 1
-        let status2 = AudioObjectIsPropertySettable(deviceID, &propertyAddress, &isSettable)
-
-        return status2 == noErr && isSettable.boolValue
-    }
-
     static func isHDMIDevice(_ deviceID: AudioDeviceID) -> Bool {
         // Check transport type
         var propertyAddress = AudioObjectPropertyAddress(
@@ -156,7 +135,7 @@ struct DeviceInfo {
     static func getInfo(for deviceID: AudioDeviceID, name: String) -> DeviceInfo? {
         guard let uid = getDeviceUID(deviceID) else { return nil }
 
-        let hasVolume = hasHardwareVolumeControl(deviceID)
+        let hasVolume = OutputVolume.read(deviceID) != nil
         let isHDMI = isHDMIDevice(deviceID)
 
         return DeviceInfo(
@@ -169,3 +148,50 @@ struct DeviceInfo {
     }
 }
 
+// Only use a whole-output control. Writing individual channels can destroy stereo balance.
+struct OutputVolume: Equatable {
+    let device: AudioDeviceID
+    let selector: AudioObjectPropertySelector
+    let scalar: Float
+    let muted: Bool
+
+    static func useSystem(available: Bool, softwareOverride: Bool?, savedLevel: Float, keys: Bool) -> Bool {
+        // Preserve existing attenuation, mute and opt-in keys on upgrade.
+        available && !(softwareOverride ?? (savedLevel < 1 || keys))
+    }
+
+    static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioDevicePropertyScopeOutput,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    static func read(_ device: AudioDeviceID) -> OutputVolume? {
+        func readBits(_ selector: AudioObjectPropertySelector) -> UInt32? {
+            var property = address(selector)
+            var writable: DarwinBoolean = false
+            var bits: UInt32 = 0
+            var size: UInt32 = 4
+            guard AudioObjectHasProperty(device, &property),
+                  AudioObjectIsPropertySettable(device, &property, &writable) == noErr, writable.boolValue,
+                  AudioObjectGetPropertyData(device, &property, 0, nil, &size, &bits) == noErr,
+                  size == 4 else { return nil }
+            return bits
+        }
+        guard let mute = readBits(kAudioDevicePropertyMute), mute <= 1 else { return nil }
+        for selector in [kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyVolumeScalar] {
+            if let bits = readBits(selector) {
+                let value = Float(bitPattern: bits)
+                if (0...1).contains(value) {
+                    return OutputVolume(device: device, selector: selector, scalar: value, muted: mute == 1)
+                }
+            }
+        }
+        return nil
+    }
+
+    func write(scalar value: Float?) -> Bool {
+        var property = Self.address(value == nil ? kAudioDevicePropertyMute : selector)
+        var bits: UInt32 = value?.bitPattern ?? (muted ? 0 : 1)
+        return AudioObjectSetPropertyData(device, &property, 0, nil, 4, &bits) == noErr
+    }
+}

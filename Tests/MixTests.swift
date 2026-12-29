@@ -2,6 +2,11 @@ import Foundation
 @main struct Tests {
  static func main() {
     let base:[Float]=[1,4.5,4,1,0,0,0,0,1,0.5]
+    let mr5=ListeningSystem.resolve("Edifier MR5",name:"")
+    for level:Float in [0.6,1] {
+        let plan=MixPlan.make(base,volume:level,rate:48000,speaker:false,compensate:true,match:0,protect:true,endpoint:mr5)
+        print("MR5-\(level)",plan.bands.map{String($0)}.joined(separator:" "),plan.gain)
+    }
     var meter=TrackLevel()
     meter.add(0,seconds:42)
     meter.add(0.1,seconds:11)

@@ -1,5 +1,8 @@
 #include "Render.h"
 #include <stdatomic.h>
+#include <assert.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -43,7 +46,16 @@ struct SMRender {
     unsigned targetFill;
     float previous[2];
 };
-SMRender *SMCreate(void) { return calloc(1,sizeof(SMRender)); }
+SMRender *SMCreate(void) {
+    SMRender *s=calloc(1,sizeof(*s));
+    if(!s) return NULL;
+    // Fault in every writable page before sharing with the analyzer or either unit.
+    volatile unsigned char *bytes=(volatile unsigned char *)s;
+    size_t page=getpagesize();
+    for(size_t i=0;i<sizeof(*s);i+=page) bytes[i]=0;
+    bytes[sizeof(*s)-1]=0; // calloc need not be page-aligned.
+    return s;
+}
 void SMFree(SMRender *s) { free(s); }
 // Called only after both units stop. Analysis counters stay monotonic.
 void SMPrepare(SMRender *s, AudioUnit unit, double rate) {
@@ -66,6 +78,10 @@ void SMPrepare(SMRender *s, AudioUnit unit, double rate) {
 }
 // Control thread only. Same peaking EQ as v12, evaluated in double precision.
 void SMConfigure(SMRender *s,const float *g,bool bypass,float volume) {
+    if(!pthread_main_np()){
+        assert(0 && "SMConfigure requires the main thread");
+        return;
+    }
     const double hz[]={32,64,125,250,500,1000,2000,4000,8000,16000};
     Parameters *p=&s->params[s->writer];
     p->volume=isfinite(volume)?fmaxf(0,fminf(1,volume)):0;

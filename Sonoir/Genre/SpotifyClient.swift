@@ -42,7 +42,11 @@ final class SpotifyClient {
     private var accessTokenExpiry = Date.distantPast
     private var listener: NWListener?
 
-    var hasRefreshToken: Bool { Keychain.read(refreshTokenKey) != nil }
+    private var restoredRefresh:String?
+    func restoreSession() -> Bool {
+        restoredRefresh=Keychain.read(refreshTokenKey)
+        return restoredRefresh != nil
+    }
 
     private var sessionID = UUID()
     private var refreshTask: Task<String, Error>?
@@ -50,6 +54,7 @@ final class SpotifyClient {
 
     @discardableResult func disconnect() -> Bool {
         guard Keychain.delete(refreshTokenKey) else { return false }
+        restoredRefresh=nil
         sessionID = UUID()
         refreshTask?.cancel()
         refreshTask = nil
@@ -207,6 +212,7 @@ final class SpotifyClient {
         if let refresh = token.refresh_token, !Keychain.save(refreshTokenKey, refresh) {
             throw SpotifyError.authFailed("Could not save the refresh token in Keychain.")
         }
+        restoredRefresh=nil
         accessToken = token.access_token
         accessTokenExpiry = Date().addingTimeInterval(TimeInterval(max(1, token.expires_in - 60)))
     }
@@ -222,7 +228,7 @@ final class SpotifyClient {
     }
 
     @MainActor private func refresh() async throws -> String {
-        guard let refresh = Keychain.read(refreshTokenKey) else { throw SpotifyError.notConnected }
+        guard let refresh = restoredRefresh ?? Keychain.read(refreshTokenKey) else { throw SpotifyError.notConnected }
         let clientID = self.clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clientID.isEmpty else { throw SpotifyError.noClientID }
         try await requestToken(form: [
@@ -364,6 +370,13 @@ final class SpotifyClient {
 }
 
 /// Stores the Spotify refresh token in your login keychain.
+#if PUBLIC_RELEASE
+enum Keychain {
+    static func read(_ key:String)->String? { nil }
+    static func save(_ key:String,_ value:String)->Bool { false }
+    static func delete(_ key:String)->Bool { false }
+}
+#else
 enum Keychain {
     #if PUBLIC_RELEASE
     private static let service="SoundMax Beta"
@@ -404,3 +417,5 @@ enum Keychain {
     }
 }
 
+
+#endif

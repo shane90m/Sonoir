@@ -166,6 +166,24 @@ final class RecordingStore {
             catch {writable=false}
         }
     }
+    func hasSavedProfile(_ key:String)->Bool {key == id && !variants.isEmpty}
+
+    // Playback only. Never use an opening match to merge or replace stored profiles.
+    func openingMatch(_ key:String,_ live:RecordingProfile)->RecordingProfile? {
+        let n=live.sections.count
+        guard key==id,variants.count==1,let saved=variants.first,
+              (2...10).contains(n), saved.sections.count>=max(n,6),
+              abs(live.correlation-saved.correlation)<0.45,
+              abs((live.peak-live.lufs)-(saved.peak-saved.lufs))<8 else {return nil}
+        var total=0.0
+        for i in 0..<n {
+            let difference=zip(saved.sections[i],live.sections[i]).reduce(0.0){$0+abs($1.0-$1.1)}
+            guard difference<0.45 else {return nil}
+            total+=difference
+        }
+        return total/Double(n)<0.25 ? saved:nil
+    }
+
     func match(_ key:String,_ live:RecordingProfile)->RecordingProfile? {
         guard key==id,live.sections.count>=2 else {return nil}
         let candidates=variants.map{($0,$0.distance(live))}.sorted{$0.1<$1.1}
@@ -202,14 +220,8 @@ struct TonePreference:Codable {
     var depth:Float=4.6
     var body:Float=2.8
     var warmth:Float=0.65
-    static var personal:Self {
-        #if PERSONAL_BUILD
-        return Self()
-        #else
-        return Self(depth:2.5,body:1.5,warmth:0.35)
-        #endif
-    }
-    func apply(_ profile:RecordingProfile)->[Float] {
+    static let reference=Self()
+    func apply(_ profile:RecordingProfile, subBassLimit:Float=0)->[Float] {
         var result=profile.cuts
         guard profile.correlation > -0.25 else {return result}
         let a=profile.average
@@ -220,6 +232,12 @@ struct TonePreference:Codable {
             Float(min(1,max(0,(limit-amount)/(limit*0.65))))
         }
         // Avoid reinforcing absent or already dominant bass.
+        if subBassLimit>0 {
+            // Bins 2...6 span ~25–43 Hz. Fade in above the noise floor and back off on heavy recordings.
+            let sub=a[2...6].reduce(0,+)
+            let presence=Float(min(1,max(0,(sub-0.01)/0.04)))
+            result[0]=subBassLimit * presence * room(sub,0.25) * scale
+        }
         if bass>0.012 && result[1]>=0 {result[1]=depth*room(bass,0.70)*scale}
         if mid>0.009 && result[2]>=0 {result[2]=body*room(mid,0.34)*scale}
         if mid>0.009 && result[3]>=0 {result[3]=warmth*room(a[21...26].reduce(0,+),0.22)*scale}

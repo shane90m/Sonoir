@@ -9,13 +9,16 @@ static void play(SMRender *s,int n) {
     assert(SMOutput(s,NULL,NULL,0,n,(AudioBufferList *)&io)==0);
     for(int i=0;i<n;i++) assert(isfinite(left[i]) && isfinite(right[i]) && fabsf(left[i])<=.944f && fabsf(right[i])<=.944f);
 }
-static void *update(void *ctx) {
+static void *playback(void *ctx) {
+    for(int i=0;i<3000;i++){store(ctx,127);play(ctx,127);}
+    return NULL;
+}
+static void update(SMRender *ctx) {
     for(int k=0;k<20000;k++){
         float gains[10]={0};
         gains[k%10]=(k%25)-12;
         SMConfigure(ctx,gains,k%8==0,(k%11)/10.f);
     }
-    return NULL;
 }
 int main(void) {
     SMRender *s=SMCreate(); assert(s);
@@ -45,9 +48,12 @@ int main(void) {
         SMRead(s,NULL,NULL,65536);
     }
     pthread_t t;
-    assert(!pthread_create(&t,NULL,update,s));
-    for(int i=0;i<3000;i++){store(s,127);play(s,127);}
-    pthread_join(t,NULL);
+    assert(!pthread_create(&t,NULL,playback,s));
+    update(s);
+    assert(!pthread_join(t,NULL));
+    if(s->fade) play(s,s->fade);
+    play(s,127);
+    assert(s->target==(19999%11)/10.f);
     for(int sign=-1;sign<=1;sign+=2){
         SMPrepare(s,NULL,48000); SMEnableAnalysis(s,false);
         store(s,512);

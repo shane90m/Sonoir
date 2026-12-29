@@ -26,6 +26,14 @@ final class SpectrumAnalyzer {
     private var pendingR = [Float]()
     private var pending: [Float] = []
     private var bandPower = [Double](repeating: 0, count: 10)
+    // Existing analysis worker only. No sample retention beyond the existing FFT.
+    private var energy64=[Double](repeating:0,count:64)
+    private var recentPower=[Double](repeating:0,count:10)
+    private var measuredSeconds=0.0
+    private var punch=BassContrast(rate:48000)
+    func recentEnergy()->(bands:[Double], spectrum:[Double], seconds:Double, punch:Bool) {
+        queue.sync { (recentPower,energy64,measuredSeconds,punch.detected) }
+    }
     private var frames = 0
     private var level = TrackLevel()
     private var recording:RecordingMeter?
@@ -101,6 +109,10 @@ final class SpectrumAnalyzer {
         pendingR.removeAll(keepingCapacity:true)
         pending.removeAll(keepingCapacity: true)
         bandPower = [Double](repeating: 0, count: 10)
+        recentPower=Array(repeating:0,count:10)
+        energy64=Array(repeating:0,count:64)
+        measuredSeconds=0
+        punch=BassContrast(rate:sampleRate)
         frames = 0
         level = TrackLevel()
         if recording != nil { recording=RecordingMeter(sampleRate) }
@@ -131,8 +143,14 @@ final class SpectrumAnalyzer {
             var l:Float = 0, r:Float = 0
             vDSP_measqv(left,1,&l,vDSP_Length(fftSize))
             vDSP_measqv(right,1,&r,vDSP_Length(fftSize))
+            punch.feed(left,right)
             recording?.feed(left,right)
+            let elapsed=Double(fftSize)/sampleRate
+            let decay=exp(-elapsed/3)
+            for i in recentPower.indices {recentPower[i]*=decay}
+            for i in energy64.indices {energy64[i]*=decay}
             if (l+r)*0.5 >= 1e-5 {
+                measuredSeconds+=elapsed
                 level.add(Double(l+r)*0.5,seconds:Double(fftSize)/sampleRate)
                 analyzeFrame(left)
                 analyzeFrame(right)
@@ -169,11 +187,66 @@ final class SpectrumAnalyzer {
         }
 
         recording?.spectrum(magnitudes,map:bins64)
+        for k in 1..<half where bins64[k]>=0 {energy64[bins64[k]]+=Double(magnitudes[k])}
         for (band, bins) in bandBins.enumerated() {
             var sum: Double = 0
             for k in bins { sum += Double(magnitudes[k]) }
+            recentPower[band]+=sum
             bandPower[band] += sum * 0.5
         }
     }
 }
 
+
+// Compare low-frequency attack and sustain through a virtual +4 dB 64 Hz
+// peaking filter. This probe runs on the analysis queue and never reaches output.
+struct BassContrast {
+    private let length:Int
+    private let low,b0,b1,b2,a2:Double
+    private var first=SIMD2<Double>.zero, bass=SIMD2<Double>.zero
+    private var z1=SIMD2<Double>.zero, z2=SIMD2<Double>.zero
+    private var energy=SIMD2<Double>.zero, bed=SIMD2<Double>.zero
+    private var count=0, sinceHit=100, hold=0
+    private var previousPower=0.0
+    var detected:Bool {hold>0}
+
+    init(rate:Double) {
+        length=max(1,Int(rate*0.04))
+        low=1-exp(-2*Double.pi*175/rate)
+        let w=2*Double.pi*64/rate, alpha=sin(w)/2.8, a=pow(10.0,0.1)
+        let k=1/(1+alpha/a)
+        b0=(1+alpha*a)*k
+        b1 = -2*cos(w)*k
+        b2=(1-alpha*a)*k
+        a2=(1-alpha/a)*k
+    }
+
+    mutating func feed(_ left:[Float],_ right:[Float]) {
+        for i in left.indices {
+            let x=SIMD2(Double(left[i]),Double(right[i]))
+            first += (x-first)*low
+            bass += (first-bass)*low
+            let probe=bass*b0+z1
+            z1=(bass-probe)*b1+z2
+            z2=bass*b2-probe*a2
+            energy += SIMD2((bass*bass).sum(),(probe*probe).sum())
+            count+=1
+            if count==length {
+                // Require an existing bass bed and two distinct hits within two seconds.
+                // Only act when the probe loses at least ~0.7 dB of attack contrast.
+                hold=max(0,hold-1)
+                sinceHit=min(100,sinceHit+1)
+                if sinceHit>=4 && previousPower>0.3*bed.x && bed.x>Double(length)*0.00002 && bed.y>1.5*bed.x &&
+                    energy.x>2*bed.x && energy.x<16*bed.x &&
+                    energy.y*bed.x < 0.85*energy.x*bed.y {
+                    if sinceHit<=50 {hold=50}
+                    sinceHit=0
+                }
+                previousPower=energy.x
+                bed += (energy-bed)*0.25
+                energy = .zero
+                count=0
+            }
+        }
+    }
+}

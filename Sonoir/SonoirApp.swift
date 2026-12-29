@@ -1,6 +1,18 @@
 import SwiftUI
 import AVFoundation
 
+final class SettingsWindow:NSWindow {
+    var endComparison:(()->Void)?
+    override func close(){
+        endComparison?()
+        super.close()
+    }
+    override func cancelOperation(_ sender:Any?) {
+        guard attachedSheet == nil else {return}
+        performClose(sender)
+    }
+}
+
 final class PlayerPanel:NSPanel {
     override var canBecomeKey:Bool {true}
     override func cancelOperation(_ sender:Any?){orderOut(nil)}
@@ -18,10 +30,33 @@ struct PlayerViewport:View {
     }
 }
 
+// Copy once before constructing models. Never write to the legacy domain.
+enum SonoirPreferencesMigration {
+    static func run(_ defaults:UserDefaults = .standard, destination:String? = Bundle.main.bundleIdentifier) {
+        #if PUBLIC_RELEASE
+        let old="uk.soundmax.SoundMaxBeta"
+        let expected="uk.shane90m.sonoir.beta"
+        #else
+        let old="com.yourname.SoundMax"
+        let expected="uk.shane90m.sonoir.personal"
+        #endif
+        guard destination == expected else {return}
+        var values=defaults.persistentDomain(forName:expected) ?? [:]
+        let marker="sonoirImportedOriginalPreferences"
+        guard values[marker] == nil else {return}
+        if let legacy=defaults.persistentDomain(forName:old) {
+            values.merge(legacy){ current,_ in current }
+        }
+        values[marker]=true
+        defaults.setPersistentDomain(values,forName:expected)
+    }
+}
+
 @main
 final class SonoirApp:NSObject, NSApplicationDelegate {
     static let shared=SonoirApp()
     static func main(){
+        SonoirPreferencesMigration.run()
         let app=NSApplication.shared
         app.delegate=shared
         app.setActivationPolicy(.accessory)
@@ -43,6 +78,11 @@ final class SonoirApp:NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification:Notification){
         let engine=self.engine,model=self.model,router=self.router
         engine.attach(eqModel:model)
+        router.subBassLimit = { [weak engine] in
+            guard let engine, engine.feature("enhanced") else { return 0 }
+            return engine.endpoint.caps[0]
+        }
+        engine.refreshTone = { [weak router] in router?.refreshTone() }
         router.resetMix = { [weak engine] in engine?.clearTrackPlan() }
         engine.trackPlan = { [weak router] in
             guard let router,router.independent else {return nil}
@@ -73,7 +113,11 @@ final class SonoirApp:NSObject, NSApplicationDelegate {
         b.image?.isTemplate=true
         b.setAccessibilityLabel("Sonoir")
         b.target=self; b.action=#selector(click)
-        b.sendAction(on:[.leftMouseUp,.rightMouseUp])
+        // Open on the initial press, even before the accessory app has focus.
+        b.sendAction(on:[.leftMouseDown,.rightMouseUp])
+        // Outside clicks and Escape already dismiss the player. Avoid hiding
+        // it during the launch-time application activation transition.
+        panel.hidesOnDeactivate=false
         panel.level = .popUpMenu
         panel.collectionBehavior=[.moveToActiveSpace,.fullScreenAuxiliary]
         panel.isOpaque=false
@@ -118,12 +162,12 @@ final class SonoirApp:NSObject, NSApplicationDelegate {
             }
             add("Open Sonoir",#selector(showPanel))
             add("Auto EQ",#selector(autoEQ));m.items.last?.state=router.enabled ? .on:.off
-            if engine.isRunning && engine.outputDeviceNeedsVolumeControl {add(model.volume==0 ? "Unmute":"Mute",#selector(mute))}
+            if engine.isRunning && engine.volumeAvailable {add(engine.muted ? "Unmute":"Mute",#selector(mute))}
             add(engine.isRunning ? "Stop processing":"Start processing",#selector(process))
             m.addItem(.separator());add("Settings…",#selector(preferences),",")
             add("Quit Sonoir",#selector(quit),"q")
             m.popUp(positioning:nil,at:NSPoint(x:0,y:b.bounds.minY),in:b)
-        } else if panel.isVisible {dismissPlayer()} else {showPanel()}
+        } else if panel.isVisible && panel.isOnActiveSpace && !panel.isMiniaturized {dismissPlayer()} else {showPanel()}
     }
     func dismissPlayer(){if panel.attachedSheet==nil {panel.orderOut(nil)}}
     @objc func layoutChanged(){if panel.isVisible {showPanel()}}
@@ -144,16 +188,20 @@ final class SonoirApp:NSObject, NSApplicationDelegate {
         host.frame=NSRect(origin:.zero,size:frame.size)
         NSApp.activate(ignoringOtherApps:true)
         panel.makeKeyAndOrderFront(nil)
+        if !NSApp.isActive { panel.orderFrontRegardless() }
     }
     @objc func autoEQ(){router.enabled.toggle()}
-    @objc func mute(){model.toggleSoftwareMute()}
+    @MainActor @objc func mute(){engine.toggleMute()}
     @objc func quit(){NSApp.terminate(nil)}
     @objc func process(){if engine.isRunning {if engine.confirmRelease(){engine.stop()}} else {engine.start()}}
     @objc func preferences(){open("General")}
     func open(_ page:String){
         dismissPlayer()
-        let w=settings ?? NSWindow(contentRect:NSRect(x:0,y:0,width:680,height:540),styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
+        let w=settings ?? SettingsWindow(contentRect:NSRect(x:0,y:0,width:680,height:540),styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
         w.isReleasedWhenClosed=false
+        (w as? SettingsWindow)?.endComparison = { [weak self] in
+            if let e=self?.engine,e.listenMode != "Normal" { e.listen("Normal") }
+        }
         w.title="Sonoir Settings"
         w.contentView=NSHostingView(rootView:Preferences(selection:Page(page)).environmentObject(engine).environmentObject(router).environmentObject(model).environmentObject(login))
         if settings==nil {w.center()}

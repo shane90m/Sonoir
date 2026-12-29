@@ -12,11 +12,16 @@ struct GenreSettingsView: View {
                 if !learning {
                 Toggle("Local music lookups only", isOn:$router.localOnly)
                 Text("When off, song details may be sent to genre providers and Spotify. Audio stays on this Mac.").font(.caption)
+                Text("Saved accounts are optional. Restore only the services you use. Your Mac may ask for the old SoundMax Keychain item. Sonoir will reuse your selection for this build.").font(.caption)
                 spotifySection.disabled(router.localOnly)
                 Divider()
-                lastFMSection
-                Divider()
-                discogsSection
+                if router.independent {
+                    Text("Individual tracks do not need genre accounts.").font(.caption)
+                } else if !router.localOnly {
+                    lastFMSection
+                    Divider()
+                    discogsSection
+                }
                 Divider()
                 } else {
                 adaptiveSection
@@ -34,6 +39,9 @@ struct GenreSettingsView: View {
     private var spotifySection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Spotify").font(.headline)
+            if !router.isConnected && !router.isConnecting {
+                Button("Restore saved Spotify sign-in"){router.restoreService("spotify")}
+            }
             TextField("Client ID", text: $router.clientID)
                 .textFieldStyle(.roundedBorder)
             HStack(spacing: 4) {
@@ -63,6 +71,7 @@ struct GenreSettingsView: View {
     private var lastFMSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("ListenBrainz (genre for mixed playlists)").font(.headline)
+            if router.listenBrainzToken.isEmpty {Button("Restore saved token"){router.restoreService("listenbrainz_token")}}
             SecureField("User token", text: $router.listenBrainzToken)
                 .textFieldStyle(.roundedBorder)
             Text("Free: sign in at listenbrainz.org, then copy the token from Settings. Without it, Sonoir falls back to artist-only genres from MusicBrainz.")
@@ -75,6 +84,7 @@ struct GenreSettingsView: View {
     private var discogsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Discogs (niche house and electronic)").font(.headline)
+            if router.discogsToken.isEmpty {Button("Restore saved token"){router.restoreService("discogs_token")}}
             SecureField("Personal access token", text: $router.discogsToken)
                 .textFieldStyle(.roundedBorder)
             Text("Free: sign in at discogs.com, open Settings > Developers, and choose Generate new token. Used when ListenBrainz has no match.")
