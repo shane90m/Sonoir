@@ -2,9 +2,17 @@
 
 # Sonoir for Mac
 
-**Sonoir adjusts the sound of your music, track by track.** I’m building it so you can press play and get a sound you love from your speakers or headphones without tweaking the EQ between songs.
+## What is Sonoir?
 
-A little warmth can give an acoustic guitar more body. On a club track, that same boost might blur the kick and bass line. Sonoir listens to how the mix changes as the song builds. It takes your type of speakers or headphones into account and adjusts the balance where it can help. Sometimes it leaves the mix almost untouched.
+Sonoir is an intelligent, adaptive audio equaliser for macOS, designed to personalise your listening experience by understanding each individual track, your listening preferences and the audio system you’re using.
+
+## The story behind Sonoir
+
+Sonoir grew out of a simple frustration: constantly finding myself adjusting EQ settings as I moved between different tracks, genres and playlists. What sounded great on one track didn’t necessarily sound right on the next.
+
+Rather than relying on static presets or broad genre classifications, I wanted to create something that genuinely understood the music being played and intelligently adapted to it, without compromising the character of the original recording.
+
+The idea is simple: your music should sound its best, shaped by how you enjoy listening to it, regardless of what you’re playing or what you’re listening through.
 
 Try an optional **three-track bass test** for each listening setup. You can keep the reference sound or let your A/B choices set the bass preference.
 
