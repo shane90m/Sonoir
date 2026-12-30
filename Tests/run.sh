@@ -15,3 +15,5 @@ xcrun swiftc -module-cache-path build/cache Tests/PanelTests.swift Sonoir/PanelP
 build/panel-tests
 xcrun swiftc -O -module-cache-path build/cache Tests/EquipmentTests.swift Sonoir/Audio/{MixPlan,Headroom}.swift -o build/equipment-tests
 build/equipment-tests
+xcrun swiftc -module-cache-path build/cache Tests/BetaUpdateTests.swift Sonoir/BetaUpdates.swift -o build/update-tests
+build/update-tests

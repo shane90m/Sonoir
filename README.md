@@ -16,13 +16,17 @@ The idea is simple: your music should sound its best, shaped by how you enjoy li
 
 Try an optional **three-track bass test** for each listening setup. You can keep the reference sound or let your A/B choices set the bass preference.
 
-**[Download Sonoir Beta 16.11.1 for Apple silicon](https://raw.githubusercontent.com/shane90m/Sonoir/main/downloads/Sonoir-16.11.1-Beta.dmg)** · [SHA-256](downloads/SHA256SUMS.txt) · [Release notes](CHANGELOG-16.11.1.md)
+**[Download Sonoir Beta 16.11.2 for Apple silicon](https://github.com/shane90m/Sonoir/releases/download/v16.11.2-beta/Sonoir-16.11.2-Beta.dmg)** · [SHA-256](https://github.com/shane90m/Sonoir/releases/download/v16.11.2-beta/SHA256SUMS.txt) · [Release notes](CHANGELOG-16.11.2.md)
 
 This is an ad hoc signed beta. Apple has not notarised it. Quit any earlier version before opening the app.
 
 ## Get started
 
-On **macOS 14.4 or later**, everything you need is in one download. Version 16.11.1 requires a Mac with Apple silicon.
+**Updating from 16.11.1 or earlier?** Download 16.11.2 manually once. Pause playback, quit Sonoir Beta and replace it in Applications. Keep its support files to preserve settings and recordings.
+
+Beta checks GitHub at launch and every 24 hours while running. Alerts let you download the DMG, defer for a day or skip that version. Install updates manually. Turn automatic checks off in **Settings → General**. Right-click the menu bar icon and select **Check for Updates** to see even a skipped version. GitHub receives a standard request without listening data.
+
+On **macOS 14.4 or later**, everything you need is in one download. Version 16.11.2 requires a Mac with Apple silicon.
 
 1. Download the disk image above and open it.
 2. Drag **Sonoir Beta** into **Applications**, then open it from there.
@@ -135,7 +139,7 @@ SOUNDMAX_SIGN_IDENTITY=- bash build-patched.sh
 bash scripts/package-beta.sh
 ```
 
-The build creates an Apple silicon app under `build/public` and a verified DMG at the repository root. Use the commands above for 16.11.1. Older Xcode project and release instructions do not apply.
+The build creates an Apple silicon app under `build/public` and a verified DMG at the repository root. Use the commands above for 16.11.2. Older Xcode project and release instructions do not apply.
 
 </details>
 

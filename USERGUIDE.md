@@ -2,9 +2,13 @@
 
 Sonoir is an intelligent, adaptive audio equaliser for macOS, designed to personalise your listening experience by understanding each individual track, your listening preferences and the audio system you’re using.
 
-On **macOS 14.4 or later**, everything you need is in one download. Version 16.11.1 requires a Mac with Apple silicon.
+**Updating from 16.11.1 or earlier?** Download 16.11.2 manually once. Pause playback, quit Sonoir Beta and replace it in Applications. Keep its support files to preserve settings and recordings.
 
-1. Open the [16.11.1 disk image](https://raw.githubusercontent.com/shane90m/Sonoir/main/downloads/Sonoir-16.11.1-Beta.dmg).
+Beta checks GitHub at launch and every 24 hours while running. Alerts let you download the DMG, defer for a day or skip that version. Install updates manually. Turn automatic checks off in **Settings → General**. Right-click the menu bar icon and select **Check for Updates** to see even a skipped version. GitHub receives a standard request without listening data.
+
+On **macOS 14.4 or later**, everything you need is in one download. Version 16.11.2 requires a Mac with Apple silicon.
+
+1. Open the [16.11.2 disk image](https://github.com/shane90m/Sonoir/releases/download/v16.11.2-beta/Sonoir-16.11.2-Beta.dmg).
 2. Drag **Sonoir Beta** into **Applications**, then open it from there.
 3. Pause your music and choose your usual speakers or headphones. Start at a low volume. Click **Start processing** and allow access to system audio so Sonoir can adjust what you hear.
 4. If you use a Mac headphone jack, select External Headphones as Output. Under **Settings → Audio → Listening through**, choose your actual speakers, such as **Bose Companion 3**. Choose **Calibrate** to compare three songs or **Skip** to use the 16.11 reference sound.

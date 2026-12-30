@@ -9,6 +9,7 @@ ditto build/public/Sonoir.app "$app"
 bin="$app/Contents/MacOS/Sonoir"
 codesign --verify --strict --deep "$app"
 test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = uk.shane90m.sonoir.beta
+test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 16.11.2
 archs=$(xcrun lipo -archs "$bin")
 [[ "$archs" == arm64 ]]
 xcrun nm -u "$bin" > "$tmp/imports"
@@ -43,5 +44,5 @@ mkdir "$tmp/readback"
     cmp "$bin" "$tmp/readback/Sonoir Beta.app/Contents/MacOS/Sonoir"
     cmp scripts/BetaGuide.txt "$tmp/readback/READ ME FIRST.txt"
 )
-mv "$tmp/Beta.dmg" Sonoir-16.11.1-Beta.dmg
-shasum -a 256 Sonoir-16.11.1-Beta.dmg
+mv "$tmp/Beta.dmg" Sonoir-16.11.2-Beta.dmg
+shasum -a 256 Sonoir-16.11.2-Beta.dmg

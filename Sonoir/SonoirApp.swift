@@ -143,6 +143,7 @@ final class SonoirApp:NSObject, NSApplicationDelegate {
         }
         NotificationCenter.default.addObserver(self,selector:#selector(layoutChanged),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         #if PUBLIC_RELEASE
+        BetaUpdates.shared.start()
         if !UserDefaults.standard.bool(forKey:"sm164_setup"){
             DispatchQueue.main.async { self.open("Welcome") }
         }
@@ -152,6 +153,7 @@ final class SonoirApp:NSObject, NSApplicationDelegate {
         engine.confirmRelease() ? .terminateNow : .terminateCancel
     }
     func applicationWillTerminate(_ notification:Notification){router.shutdown();engine.shutdown()}
+    @MainActor @objc func checkUpdates(){ BetaUpdates.shared.checkNow() }
     @objc func click(){
         guard let b=item.button else {return}
         if NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.modifierFlags.contains(.control)==true {
@@ -165,6 +167,7 @@ final class SonoirApp:NSObject, NSApplicationDelegate {
             if engine.isRunning && engine.volumeAvailable {add(engine.muted ? "Unmute":"Mute",#selector(mute))}
             add(engine.isRunning ? "Stop processing":"Start processing",#selector(process))
             m.addItem(.separator());add("Settings…",#selector(preferences),",")
+            add("Check for Updates…",#selector(checkUpdates))
             add("Quit Sonoir",#selector(quit),"q")
             m.popUp(positioning:nil,at:NSPoint(x:0,y:b.bounds.minY),in:b)
         } else if panel.isVisible && panel.isOnActiveSpace && !panel.isMiniaturized {dismissPlayer()} else {showPanel()}

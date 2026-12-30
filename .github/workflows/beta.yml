@@ -1,4 +1,4 @@
-name: Prepare 16.11.1 beta
+name: Prepare 16.11.2 beta
 on:
   workflow_dispatch:
 permissions:
@@ -17,11 +17,11 @@ jobs:
       - run: bash Tests/IdentityTests.sh
       - run: bash Tests/KeyRecoveryTests.sh
       - run: bash Tests/audit.sh
-      - run: SOUNDMAX_SIGN_IDENTITY=- bash build-patched.sh
+      - run: SONOIR_SIGN_IDENTITY=- bash build-patched.sh
       - run: bash scripts/package-beta.sh
       - name: Create draft prerelease for review
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          shasum -a 256 Sonoir-16.11.1-Beta.dmg > SHA256SUMS.txt
-          gh release create v16.11.1-beta Sonoir-16.11.1-Beta.dmg SHA256SUMS.txt --target "$GITHUB_SHA" --draft --prerelease --title "Sonoir 16.11.1 beta" --notes-file CHANGELOG-16.11.1.md
+          shasum -a 256 Sonoir-16.11.2-Beta.dmg > SHA256SUMS.txt
+          gh release create v16.11.2-beta Sonoir-16.11.2-Beta.dmg SHA256SUMS.txt --target "$GITHUB_SHA" --draft --prerelease --title "Sonoir 16.11.2 beta" --notes-file CHANGELOG-16.11.2.md

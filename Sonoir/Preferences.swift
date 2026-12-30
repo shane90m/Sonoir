@@ -7,6 +7,7 @@ final class Page:ObservableObject {
     init(_ name:String){self.name=name}
 }
 struct Preferences:View {
+    @AppStorage("betaAutomaticChecks") private var automaticChecks = true
     @ObservedObject var selection:Page
     @EnvironmentObject var e:AudioEngine
     @EnvironmentObject var m:EQModel
@@ -22,7 +23,7 @@ struct Preferences:View {
                     }.buttonStyle(.plain)
                 }
                 Spacer()
-                Text("Sonoir 16.11.1 beta").foregroundStyle(.secondary).font(.caption)
+                Text("Sonoir 16.11.2 beta").foregroundStyle(.secondary).font(.caption)
             }.padding(14).frame(width:175).background(.bar)
             Divider()
             VStack(alignment:.leading,spacing:16) {
@@ -153,7 +154,9 @@ struct Preferences:View {
             Button("Setup guide"){selection.name="Welcome"}
             #endif
             Button("Open Login Items"){login.settings()}
-            Text("Updates are manual. Pause playback, quit and replace the same edition in Applications.")
+            Toggle("Check GitHub for Beta updates at launch and daily", isOn: $automaticChecks)
+            Button("Check for Updates…"){ BetaUpdates.shared.checkNow() }
+            Text("Checks send no listening data. You choose when to download and install.")
             Toggle("Launch at login",isOn:$login.isEnabled)
             Text(login.status).foregroundStyle(.secondary)
             Text("Left-click the menu bar icon for playback controls. Right-click for quick actions and Quit.")
@@ -282,7 +285,7 @@ struct Preferences:View {
                 let panel=NSSavePanel()
                 panel.nameFieldStringValue="Sonoir-report.txt"
                 if panel.runModal() == .OK,let url=panel.url {
-                    let rows=["Sonoir 16.11.1",ProcessInfo.processInfo.operatingSystemVersionString,e.native ? "Native":"Virtual input",e.isRunning ? "Active":"Stopped"]+e.audioDiagnostics
+                    let rows=["Sonoir 16.11.2",ProcessInfo.processInfo.operatingSystemVersionString,e.native ? "Native":"Virtual input",e.isRunning ? "Active":"Stopped"]+e.audioDiagnostics
                     do {try rows.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8)}
                     catch {NSAlert(error:error).runModal()}
                 }
