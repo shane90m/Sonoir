@@ -1,4 +1,4 @@
-Sonoir Beta 16.11.1   •   Apple silicon only
+Sonoir Beta 16.11.2   •   Apple silicon only
 
 Requires an Apple silicon Mac with macOS 13 or later. Native capture requires macOS 14.4 or later.
 
@@ -19,7 +19,7 @@ What you can skip
 Balanced uses independent profiles for recognised Music tracks. Other system audio receives EQ without Spotify sign-in or genre services. Audio is processed locally. Reports include the output name, equipment selection, audio diagnostics and OS version. Review the file for identifying device names before sharing. Share a report manually if you wish.
 
 Pause before stopping or quitting. Software attenuation and mute end when processing stops and sound can become much louder. Leave the physical volume at a comfortable level.
-For updates, quit and replace the same edition in Applications. Do not delete its support files.
+Beta checks GitHub at launch and daily without sending listening data. Disable automatic checks in Settings → General. Right-click the menu bar icon to check manually. For updates, pause playback, quit and replace the same edition in Applications. Do not delete its support files.
 
 In the player select Output first (External Headphones for a Mac headphone jack). Choose Settings → Audio → Listening through once for each connection. A monitor or audio interface cannot tell Sonoir which speakers you plugged into it. Choose Studio monitors if your model is missing. Changing the speakers behind the same output requires updating this choice.
 
