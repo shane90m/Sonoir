@@ -1,6 +1,14 @@
 import Foundation
+import CoreAudio
 @main struct LogicTests {
     static func main() throws {
+        let bluetooth = DeviceInfo.Route(uid: "speaker", transport: kAudioDeviceTransportTypeBluetooth)
+        let jack = DeviceInfo.Route(uid: "BuiltInHeadphoneOutputDevice", transport: kAudioDeviceTransportTypeBuiltIn)
+        let internalSpeaker = DeviceInfo.Route(uid: "BuiltInSpeakerDevice", transport: kAudioDeviceTransportTypeBuiltIn)
+        precondition(bluetooth.follows(jack) && jack.follows(bluetooth))
+        precondition(!internalSpeaker.follows(bluetooth) && !bluetooth.follows(bluetooth))
+        precondition(!DeviceInfo.Route(uid: "tap", transport: kAudioDeviceTransportTypeVirtual).follows(jack))
+        print("PASS: Bluetooth and headphone jack switching, excluding speakers and virtual devices")
         let song = MusicTrack(["Name":"Title","Artist":"Test","Album":"Album"])!
         let replay = MusicTrack(["Name":"title","Artist":"test","Album":"Album"])!
         let remix = MusicTrack(["Name":"Title - remix","Artist":"Test","Album":"Album"])!

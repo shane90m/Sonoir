@@ -449,6 +449,9 @@ class AudioEngine: ObservableObject {
         if restart { startEngine() }
     }
 
+    // Keep the route kind even if the old device disappears before the default changes.
+    private var outputRoute = DeviceInfo.Route.other
+
     private func updateOutputDeviceInfo(_ deviceID: AudioDeviceID) {
         selectedOutputDeviceID = deviceID
 
@@ -456,6 +459,7 @@ class AudioEngine: ObservableObject {
         if let name = getDeviceName(deviceID),
            let uid = DeviceInfo.getDeviceUID(deviceID) {
             if uid != outputDeviceUID {resetListening()}
+            outputRoute = DeviceInfo.Route(uid: uid, transport: DeviceInfo.transport(deviceID))
             outputDeviceUID = uid
             outputDeviceName = name
 
@@ -532,7 +536,12 @@ class AudioEngine: ObservableObject {
             let inputRate = try getDeviceSampleRate(inputDeviceID)
             let outputRate = try getDeviceSampleRate(outputDeviceID)
             let supported = 44100.0...384000.0
-            if !native && (inputRate != outputRate || !supported.contains(inputRate)) {
+            if native {
+                // Only retune our private aggregate. Bluetooth may expose just one rate.
+                if inputRate != outputRate && supported.contains(outputRate) {
+                    _ = setDeviceSampleRate(inputDeviceID, sampleRate: outputRate)
+                }
+            } else if inputRate != outputRate || !supported.contains(inputRate) {
                 // Prefer matching the virtual device to the physical clock.
                 for candidate in [outputRate,inputRate,48000,44100,96000] where supported.contains(candidate) {
                     if try getDeviceSampleRate(inputDeviceID) != candidate,
@@ -543,9 +552,10 @@ class AudioEngine: ObservableObject {
                 }
             }
             let workingSampleRate = try getDeviceSampleRate(inputDeviceID)
-            guard supported.contains(workingSampleRate),
-                  try getDeviceSampleRate(outputDeviceID) == workingSampleRate else {
-                throw NSError(domain:"Audio", code:1, userInfo:[NSLocalizedDescriptionKey:"Set both devices to 48 kHz in Audio MIDI Setup"])
+            let playbackRate = try getDeviceSampleRate(outputDeviceID)
+            guard supported.contains(workingSampleRate), playbackRate == workingSampleRate else {
+                let message = "Unsupported audio rates (capture \(workingSampleRate) Hz, output \(playbackRate) Hz)"
+                throw NSError(domain:"Audio", code:1, userInfo:[NSLocalizedDescriptionKey:message])
             }
             var streamFormat = AudioStreamBasicDescription(
                 mSampleRate: workingSampleRate,
@@ -825,7 +835,15 @@ extension AudioEngine {
         )
         let defaultBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self else { return }
-            if self.native && self.isRunning && self.systemDefaultOutputDevice() != self.selectedOutputDeviceID {
+            if self.native && self.wantsRunning && self.systemDefaultOutputDevice() != self.selectedOutputDeviceID {
+                if let next = self.systemDefaultOutputDevice(), let uid = DeviceInfo.getDeviceUID(next),
+                   DeviceInfo.Route(uid: uid, transport: DeviceInfo.transport(next)).follows(self.outputRoute) {
+                    self.stopEngine()
+                    self.setOutputDevice(next)
+                    self.startEngine(restoring: true)
+                    return
+                }
+                guard self.isRunning else { return }
                 if let old=self.selectedOutputDeviceID, !self.isDeviceAlive(old) {
                     self.stopEngine()
                     self.scheduleRecovery(after:2,reason:"output disconnected")

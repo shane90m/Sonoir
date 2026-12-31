@@ -103,7 +103,26 @@ struct DeviceInfo {
               let result else { return nil }
         return result.takeRetainedValue() as String
     }
-    static func isHDMIDevice(_ deviceID: AudioDeviceID) -> Bool {
+    enum Route {
+        case bluetooth, headphoneJack, other
+
+        init(uid: String, transport: UInt32?) {
+            if transport == kAudioDeviceTransportTypeBluetooth {
+                self = .bluetooth
+            } else if uid == "BuiltInHeadphoneOutputDevice" {
+                self = .headphoneJack
+            } else {
+                self = .other
+            }
+        }
+
+        func follows(_ previous: Route) -> Bool {
+            (previous == .bluetooth && self == .headphoneJack) ||
+            (previous == .headphoneJack && self == .bluetooth)
+        }
+    }
+
+    static func transport(_ deviceID: AudioDeviceID) -> UInt32? {
         // Check transport type
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyTransportType,
@@ -123,13 +142,12 @@ struct DeviceInfo {
             &transportType
         )
 
-        guard status == noErr else { return false }
+        return status == noErr ? transportType : nil
+    }
 
-        // kAudioDeviceTransportTypeHDMI = 'hdmi'
-        let hdmiType = UInt32(0x68646D69) // 'hdmi' in hex
-        let displayPortType = UInt32(0x6470) // 'dp' in hex
-
-        return transportType == hdmiType || transportType == displayPortType
+    static func isHDMIDevice(_ deviceID: AudioDeviceID) -> Bool {
+        let type = transport(deviceID)
+        return type == kAudioDeviceTransportTypeHDMI || type == kAudioDeviceTransportTypeDisplayPort
     }
 
     static func getInfo(for deviceID: AudioDeviceID, name: String) -> DeviceInfo? {
