@@ -14,6 +14,20 @@ Rather than relying on static presets or broad genre classifications, I wanted t
 
 The idea is simple: your music should sound its best, shaped by how you enjoy listening to it, regardless of what you’re playing or what you’re listening through.
 
+## Coming next · Ask Sonoir
+
+**Describe how you want your music to sound. Sonoir takes care of the rest.**
+
+> “Give the bass a little more depth, but keep the vocals clear.”
+
+With **Ask Sonoir**, you’ll be able to describe what you hear in your own words. Sonoir will turn that request into an EQ adjustment you can preview while the track plays. Compare it with your current sound, then fine-tune it with a follow-up like “a little less bass” or discard it.
+
+If you like the change, you’ll choose where it applies. Keep it temporary, save it for that track, use it on your current speakers or headphones, or apply it everywhere. You’ll be able to undo it too.
+
+*Ask Sonoir is in development. The public beta below doesn’t include it yet.*
+
+## Current beta
+
 Try an optional **three-track bass test** for each listening setup. You can keep the reference sound or let your A/B choices set the bass preference.
 
 **[Download Sonoir Beta 16.11.2 for Apple silicon](https://github.com/shane90m/Sonoir/releases/download/v16.11.2-beta/Sonoir-16.11.2-Beta.dmg)** · [SHA-256](https://github.com/shane90m/Sonoir/releases/download/v16.11.2-beta/SHA256SUMS.txt) · [Release notes](CHANGELOG-16.11.2.md)
